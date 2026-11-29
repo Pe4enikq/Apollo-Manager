@@ -61,7 +61,7 @@ public sealed record OmgDatabaseTransaction(
     IReadOnlyList<AudioTrackDto> UpsertedTracks,
     IReadOnlyList<int> DeletedTrackIds,
     IReadOnlyList<TrackGroupDto> UpdatedGroups,
-    bool PreserveExistingMaclist0 = false,
+    bool PreserveExistingMaclist0 = true,
     IReadOnlyList<string>? DeletedGroupNames = null,
     IReadOnlyDictionary<string, string>? RenamedGroups = null,
     IReadOnlyList<string>? OrderedGroupNames = null);
@@ -145,7 +145,8 @@ public sealed record TranscodeRequest(
     Ea3TagMetadata Tags,
     int Ea3BlockSize = 1024,
     SignedMagicGateSlotTemplate? RecycledMagicGateSlot = null,
-    byte[]? DeviceEkb00010021Bytes = null);
+    byte[]? DeviceEkb00010021Bytes = null,
+    bool OutputInMemoryOnly = false);
 
 /// <summary>
 /// Output summary produced by L2.Codec.Pipeline for a single track job.
@@ -158,7 +159,8 @@ public sealed record TranscodeResult(
     uint CodecParams24,
     string? ErrorMessage,
     byte[]? LsiKeyring48 = null,
-    byte[]? MaclistEntry8 = null);
+    byte[]? MaclistEntry8 = null,
+    byte[]? InMemoryOmaBytes = null);
 
 /// <summary>
 /// MagicGate 0x0001 wrapped ATRAC/OMA package with 20-byte CID, 48-byte 05CIDLST record, and 8-byte MACLIST0 slot.

@@ -66,7 +66,7 @@ public sealed class MilestoneM49Batch6LogicTests
     }
 
     [Fact]
-    public async Task DestLocations_ContainsOnlyWalkmanPlayers_AndRejectsPcFolders()
+    public async Task DestLocations_IncludesWalkmanPlayersAndPcFolders_ForPlayerToPcExport()
     {
         await using var backend = new WalkmanBackendService();
         using var player = new AudioPlaybackService();
@@ -74,17 +74,21 @@ public sealed class MilestoneM49Batch6LogicTests
         vm.IsDemoModeEnabled = true;
 
         Assert.NotEmpty(vm.DestLocations);
-        Assert.All(vm.DestLocations, loc => Assert.Equal("device", loc.Kind));
-        Assert.DoesNotContain(vm.DestLocations, loc => loc.Id is "pc-library" or "pc-converted");
+        Assert.Contains(vm.DestLocations, loc => loc.Kind == "device");
+        Assert.Contains(vm.DestLocations, loc => loc.Id == "pc-library");
+        Assert.Contains(vm.DestLocations, loc => loc.Id == "pc-converted");
 
-        var pcLoc = vm.AllLocations.First(l => l.Id == "pc-library");
+        // COD-43: Selecting a PC folder destination is allowed for Player -> PC export.
+        var pcLoc = vm.DestLocations.First(l => l.Id == "pc-converted");
         vm.SelectedDestLocation = pcLoc;
         Assert.NotNull(vm.SelectedDestLocation);
-        Assert.Equal("device", vm.SelectedDestLocation!.Kind);
+        Assert.Equal("pc-converted", vm.SelectedDestLocation!.Id);
 
+        // Even with Demo Mode off and no physical device connected, PC folders remain available.
         vm.IsDemoModeEnabled = false;
-        Assert.Empty(vm.DestLocations);
-        Assert.Null(vm.SelectedDestLocation);
+        Assert.Contains(vm.DestLocations, loc => loc.Id == "pc-library");
+        Assert.Contains(vm.DestLocations, loc => loc.Id == "pc-converted");
+        Assert.NotNull(vm.SelectedDestLocation);
     }
 
     [Fact]

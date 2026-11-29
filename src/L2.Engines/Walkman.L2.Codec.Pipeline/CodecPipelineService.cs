@@ -36,8 +36,16 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
         }
 
         var crypto = _cryptoResolver();
-        string tempDir = Path.Combine(Path.GetTempPath(), $"apollo_codec_{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
+        string? tempDir = null;
+        string EnsureTempDir()
+        {
+            if (tempDir is null)
+            {
+                tempDir = Path.Combine(Path.GetTempPath(), $"apollo_codec_{Guid.NewGuid():N}");
+                Directory.CreateDirectory(tempDir);
+            }
+            return tempDir;
+        }
 
         try
         {
@@ -48,14 +56,15 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
 
             if (request.TargetCodec == AudioCodecId.LinearPcm)
             {
+                string workDir = EnsureTempDir();
                 string outExt = Path.GetExtension(request.StagingOutputPath).ToLowerInvariant();
-                string pcmWavPath = Path.Combine(tempDir, "pcm44k.wav");
+                string pcmWavPath = Path.Combine(workDir, "pcm44k.wav");
                 AudioResamplerPipeline.DecodeTo44100StereoWav(request.SourceFilePath, pcmWavPath, ct);
 
                 byte[] outputBytes;
                 if (outExt == ".flac")
                 {
-                    string flacPath = Path.Combine(tempDir, "out.flac");
+                    string flacPath = Path.Combine(workDir, "out.flac");
                     WriteVerbatimFlacFromWav(pcmWavPath, flacPath, ct);
                     outputBytes = await File.ReadAllBytesAsync(flacPath, ct).ConfigureAwait(false);
                 }
@@ -80,9 +89,7 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
                 request.EncryptionMode == OmaEncryptionMode.Unprotected_0xFFFF &&
                 request.StagingOutputPath.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase))
             {
-                string encodedMp3 = Path.Combine(tempDir, "offline.mp3");
-                AudioResamplerPipeline.TranscodeToMp3File(request.SourceFilePath, encodedMp3, NormalizeMp3Bitrate(request.TargetBitrateKbps), ct);
-                byte[] mp3Bytes = await File.ReadAllBytesAsync(encodedMp3, ct).ConfigureAwait(false);
+                byte[] mp3Bytes = AudioResamplerPipeline.TranscodeToMp3Bytes(request.SourceFilePath, NormalizeMp3Bitrate(request.TargetBitrateKbps), ct);
                 await WriteStagedFileAtomicAsync(request.StagingOutputPath, mp3Bytes, ct).ConfigureAwait(false);
                 AudioMetadataHelper.WriteMetadata(request.StagingOutputPath, request.Tags);
                 var mp3Info = crypto.InspectMp3Payload(mp3Bytes);
@@ -102,15 +109,15 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
                         "MP3 streams on Sony Walkman require 0xFFFE or 0xFFFF framing rather than MagicGate 0x0001.");
                 }
 
-                omaBytes = await BuildMp3OmaAsync(request, crypto, tempDir, ct).ConfigureAwait(false);
+                omaBytes = await BuildMp3OmaAsync(request, crypto, ct).ConfigureAwait(false);
             }
             else if (request.TargetCodec == AudioCodecId.Atrac1)
             {
-                return await BuildAtrac1Async(request, tempDir, ct).ConfigureAwait(false);
+                return await BuildAtrac1Async(request, EnsureTempDir(), ct).ConfigureAwait(false);
             }
             else if (request.TargetCodec == AudioCodecId.Atrac3)
             {
-                var (wrapped, frameCount) = await BuildAtrac3OmaAsync(request, crypto, tempDir, ct).ConfigureAwait(false);
+                var (wrapped, frameCount) = await BuildAtrac3OmaAsync(request, crypto, EnsureTempDir(), ct).ConfigureAwait(false);
                 omaBytes = wrapped.OmaBytes;
                 lsiKeyring48 = wrapped.LsiKeyring48;
                 maclistEntry8 = wrapped.MaclistEntry8;
@@ -118,7 +125,7 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
             }
             else if (request.TargetCodec == AudioCodecId.Atrac3Plus)
             {
-                var (wrapped, frameCount) = await BuildAtrac3PlusOmaAsync(request, crypto, tempDir, ct).ConfigureAwait(false);
+                var (wrapped, frameCount) = await BuildAtrac3PlusOmaAsync(request, crypto, EnsureTempDir, ct).ConfigureAwait(false);
                 omaBytes = wrapped.OmaBytes;
                 lsiKeyring48 = wrapped.LsiKeyring48;
                 maclistEntry8 = wrapped.MaclistEntry8;
@@ -135,7 +142,11 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
                     $"Target codec '{request.TargetCodec}' is not supported by Codec.Pipeline.");
             }
 
-            await WriteStagedFileAtomicAsync(request.StagingOutputPath, omaBytes, ct).ConfigureAwait(false);
+            if (!request.OutputInMemoryOnly)
+            {
+                await WriteStagedFileAtomicAsync(request.StagingOutputPath, omaBytes, ct).ConfigureAwait(false);
+            }
+
             var parsed = crypto.ParseHeader(omaBytes);
 
             return new TranscodeResult(
@@ -146,7 +157,8 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
                 CodecParams24: parsed.CodecParams24,
                 ErrorMessage: null,
                 LsiKeyring48: lsiKeyring48,
-                MaclistEntry8: maclistEntry8);
+                MaclistEntry8: maclistEntry8,
+                InMemoryOmaBytes: request.OutputInMemoryOnly ? omaBytes : null);
         }
         catch (OperationCanceledException)
         {
@@ -158,7 +170,7 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
         }
         finally
         {
-            if (Directory.Exists(tempDir))
+            if (tempDir is not null && Directory.Exists(tempDir))
             {
                 try
                 {
@@ -219,6 +231,7 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
 
     private static void WriteVerbatimFlacFromWav(string wavPath, string flacPath, CancellationToken ct)
     {
+        using var priorityScope = EncodingPriorityScope.EnterBelowNormal();
         using var reader = new NAudio.Wave.WaveFileReader(wavPath);
         int sampleRate = reader.WaveFormat.SampleRate;
         int channels = reader.WaveFormat.Channels;
@@ -393,6 +406,7 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
                     string atracdencExe = ExternalCodecToolRunner.ResolveToolExecutable("atracdenc", "atracdenc.exe");
                     await ExternalCodecToolRunner.RunProcessAsync(atracdencExe, ["-d", "-i", sourceOmaPath, "-o", decodedWav], ct)
                         .ConfigureAwait(false);
+                    AudioResamplerPipeline.RepairZeroLengthWavHeader(decodedWav);
                 }
                 else
                 {
@@ -427,22 +441,56 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
                 return true;
             }
 
-            byte[] omaBytes = await File.ReadAllBytesAsync(sourceOmaPath, ct).ConfigureAwait(false);
+            byte[] omaBytes = await ReadAllBytesWithShareRetryAsync(sourceOmaPath, ct).ConfigureAwait(false);
             var header = crypto.ParseHeader(omaBytes);
             if (header.CodecId == AudioCodecId.Mp3)
             {
                 int trackId = TryParseTrackIdFromPath(sourceOmaPath) ?? 1;
-                byte[] cleanMp3WithId3 = crypto.UnwrapOmaToMp3(omaBytes, trackId, hardwareDeviceKey);
+                uint? effectiveKey = hardwareDeviceKey;
+                if (header.EncryptionId == OmaEncryptionMode.HardwareXor_0xFFFE)
+                {
+                    effectiveKey ??= TryResolveAncestorDvIdKey(sourceOmaPath);
+                    if (!effectiveKey.HasValue || !LooksLikeValidUnwrappedMp3(omaBytes, header.AudioPayloadOffset, trackId, effectiveKey.Value, crypto))
+                    {
+                        if (TryRecoverMp3HardwareKey(omaBytes, header.AudioPayloadOffset, trackId, out uint recovered))
+                        {
+                            effectiveKey = recovered;
+                        }
+                    }
+
+                    if (!effectiveKey.HasValue)
+                    {
+                        return false;
+                    }
+                }
 
                 if (outExt == ".mp3")
                 {
+                    byte[] cleanMp3WithId3 = crypto.UnwrapOmaToMp3(omaBytes, trackId, effectiveKey);
                     await WriteStagedFileAtomicAsync(outputFilePath, cleanMp3WithId3, ct).ConfigureAwait(false);
                     AudioMetadataHelper.WriteMetadata(outputFilePath, header.Tags);
                     return true;
                 }
 
+                // For WAV playback/transcode, write raw descrambled MPEG frames (no synthetic UTF-16LE ID3 header)
+                // starting at the first MPEG sync so MediaFoundation / Mp3FileReader never chokes on tag framing.
+                byte[] rawMp3 = omaBytes.AsSpan(header.AudioPayloadOffset).ToArray();
+                if (header.EncryptionId == OmaEncryptionMode.HardwareXor_0xFFFE)
+                {
+                    uint trackXor = crypto.ComputeTrackXorKey(trackId, effectiveKey!.Value);
+                    crypto.ApplyXorScrambleInPlace(rawMp3, trackXor);
+                }
+
+                int syncOff = FindFirstMpegFrameSync(rawMp3);
                 string tempMp3 = Path.Combine(tempDir, "unwrapped.mp3");
-                await File.WriteAllBytesAsync(tempMp3, cleanMp3WithId3, ct).ConfigureAwait(false);
+                if (syncOff > 0)
+                {
+                    await File.WriteAllBytesAsync(tempMp3, rawMp3.AsSpan(syncOff).ToArray(), ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await File.WriteAllBytesAsync(tempMp3, rawMp3, ct).ConfigureAwait(false);
+                }
 
                 string tempWav = Path.Combine(tempDir, "decoded.wav");
                 AudioResamplerPipeline.DecodeTo44100StereoWav(tempMp3, tempWav, ct);
@@ -453,38 +501,63 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
 
             if (header.CodecId is AudioCodecId.Atrac3 or AudioCodecId.Atrac3Plus or AudioCodecId.Atrac3Lossless or AudioCodecId.Atrac3PlusLossless)
             {
-                string vgmInputPath = sourceOmaPath;
+                string vgmInputPath;
+                byte[]? canonicalPayload = null;
                 if (header.EncryptionId is OmaEncryptionMode.HardwareXor_0xFFFE or OmaEncryptionMode.MagicGateLsi_0x0001)
                 {
-                    if (header.EncryptionId == OmaEncryptionMode.HardwareXor_0xFFFE && !hardwareDeviceKey.HasValue)
+                    uint? effectiveKey = hardwareDeviceKey ?? TryResolveAncestorDvIdKey(sourceOmaPath);
+                    if (header.EncryptionId == OmaEncryptionMode.HardwareXor_0xFFFE && !effectiveKey.HasValue)
                     {
                         return false;
                     }
 
                     int trackId = TryParseTrackIdFromPath(sourceOmaPath) ?? 1;
                     byte[]? ekbBytes = TryLoadAncestorEkb00010021(sourceOmaPath);
-                    byte[] plainPayload = crypto.DecryptOmaPayload(omaBytes, trackId, hardwareDeviceKey, ekbBytes);
-                    var unwrapped = crypto.WrapAtracToOma(
-                        plainPayload,
-                        header.CodecId,
-                        header.CodecParams24,
-                        header.DurationMs,
-                        header.FrameCount,
-                        trackId,
-                        hardwareDeviceKey: null,
-                        OmaEncryptionMode.Unprotected_0xFFFF,
-                        header.Tags,
-                        Math.Max(1024, header.Ea3BlockSize),
-                        header.ContentId20);
+                    canonicalPayload = crypto.DecryptOmaPayload(omaBytes, trackId, effectiveKey, ekbBytes);
+                    byte[] canonicalOma = BuildCanonicalUnencryptedEa3Oma(header, canonicalPayload);
 
                     vgmInputPath = Path.Combine(tempDir, "decrypted.oma");
-                    await File.WriteAllBytesAsync(vgmInputPath, unwrapped.OmaBytes, ct).ConfigureAwait(false);
+                    await File.WriteAllBytesAsync(vgmInputPath, canonicalOma, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    // Stage already-buffered bytes locally so vgmstream-cli.exe never opens a handle directly on USB flash media
+                    vgmInputPath = Path.Combine(tempDir, "buffered.oma");
+                    await File.WriteAllBytesAsync(vgmInputPath, omaBytes, ct).ConfigureAwait(false);
                 }
 
                 string vgmCli = ExternalCodecToolRunner.ResolveToolExecutable("vgmstream", "vgmstream-cli.exe");
                 string decodedWav = Path.Combine(tempDir, "vgm_out.wav");
-                await ExternalCodecToolRunner.RunProcessAsync(vgmCli, ["-o", decodedWav, vgmInputPath], ct)
-                    .ConfigureAwait(false);
+                try
+                {
+                    await ExternalCodecToolRunner.RunProcessAsync(vgmCli, ["-o", decodedWav, vgmInputPath], ct)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Fallback 1: strip ea3 tag block into canonical 96-byte EA3\x01 0xFFFF for vgmstream
+                    canonicalPayload ??= omaBytes.AsSpan(header.AudioPayloadOffset).ToArray();
+                    string canonicalPath = Path.Combine(tempDir, "canonical_ea3.oma");
+                    await File.WriteAllBytesAsync(canonicalPath, BuildCanonicalUnencryptedEa3Oma(header, canonicalPayload), ct).ConfigureAwait(false);
+                    try
+                    {
+                        await ExternalCodecToolRunner.RunProcessAsync(vgmCli, ["-o", decodedWav, canonicalPath], ct)
+                            .ConfigureAwait(false);
+                    }
+                    catch when (header.CodecId == AudioCodecId.Atrac3)
+                    {
+                        // Fallback 2: decode ATRAC3 directly via atracdenc.exe -d
+                        string atracdencExe = ExternalCodecToolRunner.ResolveToolExecutable("atracdenc", "atracdenc.exe");
+                        await ExternalCodecToolRunner.RunProcessAsync(atracdencExe, ["-d", "-i", canonicalPath, "-o", decodedWav], ct)
+                            .ConfigureAwait(false);
+                        AudioResamplerPipeline.RepairZeroLengthWavHeader(decodedWav);
+                    }
+                }
+
+                if (!File.Exists(decodedWav))
+                {
+                    return false;
+                }
 
                 if (outExt == ".mp3")
                 {
@@ -594,7 +667,6 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
     private static async Task<byte[]> BuildMp3OmaAsync(
         TranscodeRequest request,
         IOpenMgCryptoService crypto,
-        string tempDir,
         CancellationToken ct)
     {
         byte[] mp3SourceBytes;
@@ -611,16 +683,12 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
             }
             else
             {
-                string resampledMp3 = Path.Combine(tempDir, "resampled.mp3");
-                AudioResamplerPipeline.TranscodeToMp3File(request.SourceFilePath, resampledMp3, NormalizeMp3Bitrate(request.TargetBitrateKbps), ct);
-                mp3SourceBytes = await File.ReadAllBytesAsync(resampledMp3, ct).ConfigureAwait(false);
+                mp3SourceBytes = AudioResamplerPipeline.TranscodeToMp3Bytes(request.SourceFilePath, NormalizeMp3Bitrate(request.TargetBitrateKbps), ct);
             }
         }
         else
         {
-            string encodedMp3 = Path.Combine(tempDir, "encoded.mp3");
-            AudioResamplerPipeline.TranscodeToMp3File(request.SourceFilePath, encodedMp3, NormalizeMp3Bitrate(request.TargetBitrateKbps), ct);
-            mp3SourceBytes = await File.ReadAllBytesAsync(encodedMp3, ct).ConfigureAwait(false);
+            mp3SourceBytes = AudioResamplerPipeline.TranscodeToMp3Bytes(request.SourceFilePath, NormalizeMp3Bitrate(request.TargetBitrateKbps), ct);
         }
 
         return crypto.WrapMp3ToOma(
@@ -731,7 +799,7 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
     private async Task<(MagicGate0x0001WrapResult Wrapped, uint FrameCount)> BuildAtrac3PlusOmaAsync(
         TranscodeRequest request,
         IOpenMgCryptoService crypto,
-        string tempDir,
+        Func<string> ensureTempDir,
         CancellationToken ct)
     {
         int ea3Size = request.EncryptionMode == OmaEncryptionMode.MagicGateLsi_0x0001
@@ -792,21 +860,33 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
             }
         }
 
-        string normalizedWav = Path.Combine(tempDir, "pcm44k_atp.wav");
+        Atrac3PlusEncodeOutput encoded;
         if (srcExt is ".oma" or ".aa3" or ".omg")
         {
+            string normalizedWav = Path.Combine(ensureTempDir(), "pcm44k_atp.wav");
             bool extracted = await ExtractFromOmaAsync(request.SourceFilePath, normalizedWav, request.HardwareDeviceKey, ct).ConfigureAwait(false);
-            if (!extracted)
+            if (extracted)
             {
-                AudioResamplerPipeline.DecodeTo44100StereoWav(request.SourceFilePath, normalizedWav, ct);
+                using var extractedPcm = AudioResamplerPipeline.OpenNormalized44100StereoPcm16(
+                    normalizedWav, ct, applyAtrac3PlusHeadroomGuard: true);
+                encoded = Atrac3PlusEncoder.EncodeWaveProvider16(extractedPcm.Provider, request.TargetBitrateKbps, ct);
+            }
+            else
+            {
+                using var pcmFallback = AudioResamplerPipeline.OpenNormalized44100StereoPcm16(
+                    request.SourceFilePath, ct, applyAtrac3PlusHeadroomGuard: true);
+                encoded = Atrac3PlusEncoder.EncodeWaveProvider16(pcmFallback.Provider, request.TargetBitrateKbps, ct);
             }
         }
         else
         {
-            AudioResamplerPipeline.DecodeTo44100StereoWav(request.SourceFilePath, normalizedWav, ct);
+            // COD-41 Phase 2 + COD-44 (§6.3): Stream normalized 44.1 kHz / 16-bit stereo PCM directly into
+            // ATRAC3plus encoder in memory with -0.8 dB True-Peak headroom guard — zero intermediate WAV on disk.
+            using var pcm16 = AudioResamplerPipeline.OpenNormalized44100StereoPcm16(
+                request.SourceFilePath, ct, applyAtrac3PlusHeadroomGuard: true);
+            encoded = Atrac3PlusEncoder.EncodeWaveProvider16(pcm16.Provider, request.TargetBitrateKbps, ct);
         }
 
-        var encoded = Atrac3PlusEncoder.EncodeWavFile(normalizedWav, request.TargetBitrateKbps, ct);
         uint durationMs = request.Tags.DurationMs > 0 ? request.Tags.DurationMs : encoded.DurationMs;
 
         var tagsWithDuration = request.Tags with { DurationMs = durationMs };
@@ -920,5 +1000,174 @@ public sealed class CodecPipelineService : ICodecService, IAudioStreamDecoder
         }
 
         return null;
+    }
+
+    private static async Task<byte[]> ReadAllBytesWithShareRetryAsync(string path, CancellationToken ct)
+    {
+        int[] backoffsMs = [60, 150];
+        for (int attempt = 0; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                long length = fs.Length;
+                byte[] buffer = new byte[length];
+                int offset = 0;
+                while (offset < buffer.Length)
+                {
+                    int read = await fs.ReadAsync(buffer.AsMemory(offset), ct).ConfigureAwait(false);
+                    if (read == 0) break;
+                    offset += read;
+                }
+                if (offset < buffer.Length)
+                {
+                    Array.Resize(ref buffer, offset);
+                }
+                return buffer;
+            }
+            catch (IOException) when (attempt < backoffsMs.Length)
+            {
+                await Task.Delay(backoffsMs[attempt], ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static byte[] BuildCanonicalUnencryptedEa3Oma(OmaHeaderInfo header, ReadOnlySpan<byte> plainPayload)
+    {
+        byte[] result = new byte[Ea3DescriptorSize + plainPayload.Length];
+        result[0] = (byte)'E';
+        result[1] = (byte)'A';
+        result[2] = (byte)'3';
+        result[3] = 0x01; // Canonical raw EA3 v1 accepted by vgmstream, FFmpeg, and atracdenc
+        result[4] = 0x00;
+        result[5] = Ea3DescriptorSize;
+        result[6] = 0xFF;
+        result[7] = 0xFF;
+        result[32] = (byte)header.CodecId;
+        result[33] = (byte)((header.CodecParams24 >> 16) & 0xFF);
+        result[34] = (byte)((header.CodecParams24 >> 8) & 0xFF);
+        result[35] = (byte)(header.CodecParams24 & 0xFF);
+        BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(36, 4), header.DurationMs);
+        BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(40, 4), header.FrameCount);
+        plainPayload.CopyTo(result.AsSpan(Ea3DescriptorSize));
+        return result;
+    }
+
+    private static uint? TryResolveAncestorDvIdKey(string sourceOmaPath)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(sourceOmaPath));
+            for (int depth = 0; depth < 4 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                string[] candidates =
+                [
+                    Path.Combine(dir, "DvID.DAT"),
+                    Path.Combine(dir, "MP3FM", "DvID.DAT"),
+                    Path.Combine(dir, "OMGAUDIO", "DvID.DAT")
+                ];
+                foreach (string cand in candidates)
+                {
+                    if (!File.Exists(cand)) continue;
+                    byte[] bytes = File.ReadAllBytes(cand);
+                    if (bytes.Length >= 14)
+                    {
+                        uint key = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(10, 4));
+                        if (key != 0) return key;
+                    }
+                    else if (bytes.Length >= 4)
+                    {
+                        uint key = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(0, 4));
+                        if (key != 0) return key;
+                    }
+                }
+
+                dir = Path.GetDirectoryName(dir);
+            }
+        }
+        catch
+        {
+            // Best-effort DvID.DAT lookup
+        }
+
+        return null;
+    }
+
+    private static bool LooksLikeValidUnwrappedMp3(
+        ReadOnlySpan<byte> omaBytes,
+        int payloadOffset,
+        int trackId,
+        uint deviceKey,
+        IOpenMgCryptoService crypto)
+    {
+        int sampleLen = Math.Min(64, omaBytes.Length - payloadOffset);
+        if (sampleLen < 4) return false;
+        byte[] probe = omaBytes.Slice(payloadOffset, sampleLen).ToArray();
+        uint xorKey = crypto.ComputeTrackXorKey(trackId, deviceKey);
+        crypto.ApplyXorScrambleInPlace(probe, xorKey);
+        return IsMpegFrameHeader(probe, 0);
+    }
+
+    private static bool TryRecoverMp3HardwareKey(
+        ReadOnlySpan<byte> omaBytes,
+        int payloadOffset,
+        int trackId,
+        out uint recoveredDeviceKey)
+    {
+        recoveredDeviceKey = 0;
+        ReadOnlySpan<byte> payload = omaBytes.Slice(payloadOffset);
+        if (payload.Length < 48) return false;
+
+        // Probe frequent 4-byte aligned zero runs (common in Xing/Info/LAME padding & silent frames)
+        var freq = new Dictionary<uint, int>();
+        int limit = Math.Min(payload.Length - 4, 8192);
+        for (int off = 4; off < limit; off += 4)
+        {
+            uint word = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(off, 4));
+            freq[word] = freq.TryGetValue(word, out int c) ? c + 1 : 1;
+        }
+
+        foreach (var kv in freq.OrderByDescending(k => k.Value).Take(12))
+        {
+            uint candTrackXor = kv.Key;
+            byte[] head = payload.Slice(0, 4).ToArray();
+            head[0] ^= (byte)(candTrackXor >> 24);
+            head[1] ^= (byte)(candTrackXor >> 16);
+            head[2] ^= (byte)(candTrackXor >> 8);
+            head[3] ^= (byte)candTrackXor;
+            if (IsMpegFrameHeader(head, 0))
+            {
+                uint baseTerm = unchecked(0x2465u + (uint)trackId * 0x5296E435u);
+                recoveredDeviceKey = candTrackXor ^ baseTerm;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int FindFirstMpegFrameSync(ReadOnlySpan<byte> data)
+    {
+        int limit = Math.Min(data.Length - 4, 4096);
+        for (int i = 0; i <= limit; i++)
+        {
+            if (IsMpegFrameHeader(data, i)) return i;
+        }
+        return 0;
+    }
+
+    private static bool IsMpegFrameHeader(ReadOnlySpan<byte> data, int offset)
+    {
+        if (offset + 4 > data.Length) return false;
+        byte b0 = data[offset];
+        byte b1 = data[offset + 1];
+        byte b2 = data[offset + 2];
+        if (b0 != 0xFF || (b1 & 0xE0) != 0xE0) return false;
+        int version = (b1 >> 3) & 0x03;
+        int layer = (b1 >> 1) & 0x03;
+        int bitrateIdx = (b2 >> 4) & 0x0F;
+        int sampleRateIdx = (b2 >> 2) & 0x03;
+        return version != 1 && layer != 0 && bitrateIdx != 0 && bitrateIdx != 15 && sampleRateIdx != 3;
     }
 }

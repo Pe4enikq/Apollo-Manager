@@ -13,7 +13,7 @@ namespace Walkman.L3.AppShell.Controls.Legacy;
 
 /// <summary>
 /// Archived prototype 1-bit/2-bit OLED matrix renderer moved to Legacy pending multi-generation
-/// Walkman screen customization research (see Ticket UI-01 in report desk/TICKETS_UI_POST_MVP_RESEARCH.md).
+/// Walkman screen customization research.
 /// </summary>
 public sealed class OledMatrixPreviewControl : Control
 {

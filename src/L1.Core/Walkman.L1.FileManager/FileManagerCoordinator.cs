@@ -40,6 +40,12 @@ public sealed class FileManagerCoordinator
         SignedMagicGateSlotTemplate? RecycledSlot,
         byte[]? EkbBytes);
 
+    private sealed record CompletedSyncJob(
+        int OrderIndex,
+        SyncJobItem Job,
+        TranscodeResult Result,
+        byte[] OmaBytes);
+
     private readonly IModuleOrchestrator _orchestrator;
     private readonly IWalkmanEventBus? _eventBus;
     private readonly MagicGateSlotPoolStore _slotPoolStore;
@@ -444,15 +450,12 @@ public sealed class FileManagerCoordinator
         var claimedReplaceSlots = new HashSet<int>();
         int nextLinearId = (usedTrackIds.Count > 0 ? usedTrackIds.Max() : 0) + 1;
 
-        // Gated for v0.1.1b until COD-36 COM/ICV minting is completed in v0.2.0b;
-        // preserve Option 2 slot-recycling (freeSignedQueue + explicit ReplaceTrackId).
-        const bool enableScsiAutoMint = false;
         int nonReplace0001Needed = requests.Count(r =>
             !r.ReplaceTrackId.HasValue &&
             ResolveRequiredEncryption(device, r.TargetCodec) == OmaEncryptionMode.MagicGateLsi_0x0001);
         int slotDeficit = Math.Max(0, nonReplace0001Needed - freeSignedQueue.Count);
         string? autoMintError = null;
-        if (enableScsiAutoMint && !allowUnsignedMaclist0ForTesting && hwIcvForSync is not null && slotDeficit > 0 && icvBridge is not null)
+        if (!allowUnsignedMaclist0ForTesting && hwIcvForSync is not null && slotDeficit > 0 && icvBridge is not null)
         {
             var bridgeCap = icvBridge.ProbeCapability();
             if (bridgeCap is { IsSupportedOs: true, IsHostRuntimePresent: true, IsWorkerAvailable: true })
@@ -514,6 +517,28 @@ public sealed class FileManagerCoordinator
             for (int i = 0; i < requests.Count; i++)
             {
                 var req = requests[i];
+                if (device.Profile.Codecs.Count > 0)
+                {
+                    var codecCap = device.Profile.Codecs.FirstOrDefault(c => c.Codec == req.TargetCodec);
+                    if (codecCap is null)
+                    {
+                        string supportedList = string.Join(", ", device.Profile.Codecs.Select(c => c.Codec));
+                        planningErrors.Add(
+                            $"{Path.GetFileName(req.SourceFilePath)}: Codec '{req.TargetCodec}' is not supported by {device.ResolvedModelCode} (supported: {supportedList}) — blocked to prevent 'CANT PLAY' on hardware.");
+                        continue;
+                    }
+
+                    if (req.TargetBitrateKbps > 0 &&
+                        codecCap.SupportedBitratesKbps.Count > 0 &&
+                        !codecCap.SupportedBitratesKbps.Contains(req.TargetBitrateKbps))
+                    {
+                        string bitrates = string.Join(", ", codecCap.SupportedBitratesKbps);
+                        planningErrors.Add(
+                            $"{Path.GetFileName(req.SourceFilePath)}: Bitrate {req.TargetBitrateKbps} kbps for '{req.TargetCodec}' is not supported by {device.ResolvedModelCode} (supported: {bitrates} kbps).");
+                        continue;
+                    }
+                }
+
                 var tags = req.TagOverrides ?? codec.ExtractMetadata(req.SourceFilePath);
                 var encMode = ResolveRequiredEncryption(device, req.TargetCodec);
 
@@ -562,7 +587,7 @@ public sealed class FileManagerCoordinator
                     {
                         string hint = !string.IsNullOrWhiteSpace(autoMintError)
                             ? $"Automatic 0x0001 slot minting failed: {autoMintError}"
-                            : "Delete an existing 0x0001 track to recycle its pre-signed slot, specify ReplaceTrackId, or use MP3 (0xFFFE). (Direct SCSI slot minting is coming in v0.2.0b.)";
+                            : "Use 'Allocate ATRAC3+ Slots' in Device & System, delete an existing 0x0001 track to recycle its slot, or use MP3 (0xFFFE).";
 
                         planningErrors.Add(
                             $"{Path.GetFileName(req.SourceFilePath)}: No free pre-signed OpenMG 0x0001 slot available ({signedSlotIds.Count} signed slot(s), 0 free) — refusing to mutate hardware-protected MACLIST0.DAT. {hint}");
@@ -589,111 +614,216 @@ public sealed class FileManagerCoordinator
                 return new SyncBatchResult(0, planningErrors.Count, Array.Empty<AudioTrackDto>(), planningErrors.ToArray());
             }
 
-            int workerCount = Math.Clamp(Environment.ProcessorCount, 1, Math.Min(4, jobs.Count));
-            var channel = Channel.CreateBounded<SyncJobItem>(new BoundedChannelOptions(Math.Max(2, workerCount * 2))
+            // COD-41 Phase 1: True pipelined Producer-Consumer architecture.
+            // Multiple CPU encoder workers (ProcessorCount - 1) decode/transcode/package .OMA in memory
+            // and push completed payloads into a bounded Channel<T> (4-8 tracks capacity) drained by
+            // a single strictly-serialized USB writer (Concurrency = 1) to protect Walkman FAT16/USB 1.1 I/O.
+            int workerCount = Math.Clamp(Math.Max(1, Environment.ProcessorCount - 1), 1, jobs.Count);
+            int readyQueueCapacity = Math.Clamp(workerCount, 4, 8);
+
+            var inputChannel = Channel.CreateUnbounded<(int OrderIndex, SyncJobItem Job)>(new UnboundedChannelOptions
             {
                 SingleWriter = true,
                 SingleReader = false
             });
-
-            var succeededJobs = new ConcurrentBag<(SyncJobItem Job, TranscodeResult Result)>();
-            var errors = new ConcurrentBag<string>(planningErrors);
-            int completedCounter = 0;
-
-            var workers = Enumerable.Range(0, workerCount).Select(_ => Task.Run(async () =>
+            for (int idx = 0; idx < jobs.Count; idx++)
             {
-                await foreach (var job in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
-                {
-                    var trReq = new TranscodeRequest(
-                        SourceFilePath: job.Request.SourceFilePath,
-                        StagingOutputPath: job.StagedOmaPath,
-                        TargetCodec: job.Request.TargetCodec,
-                        TargetBitrateKbps: job.Request.TargetBitrateKbps,
-                        EncryptionMode: job.EncryptionMode,
-                        TrackId: job.TrackId,
-                        HardwareDeviceKey: device.HardwareDvIdKey,
-                        Tags: job.Tags,
-                        Ea3BlockSize: job.EncryptionMode == OmaEncryptionMode.MagicGateLsi_0x0001 ? 2048 : 1024,
-                        RecycledMagicGateSlot: job.RecycledSlot,
-                        DeviceEkb00010021Bytes: job.EkbBytes);
-
-                    var result = await codec.ProcessToOmaAsync(trReq, ct).ConfigureAwait(false);
-                    if (result.Success)
-                    {
-                        succeededJobs.Add((job, result));
-                    }
-                    else
-                    {
-                        errors.Add($"{Path.GetFileName(job.Request.SourceFilePath)}: {result.ErrorMessage ?? "Transcode failed"}");
-                    }
-
-                    int done = Interlocked.Increment(ref completedCounter);
-                    _eventBus?.Publish(new TransferProgressEvent(
-                        jobId,
-                        done,
-                        jobs.Count,
-                        job.Tags.Title,
-                        Math.Round(done * 55.0 / jobs.Count, 1)));
-                }
-            }, ct)).ToArray();
-
-            foreach (var job in jobs)
-            {
-                await channel.Writer.WriteAsync(job, ct).ConfigureAwait(false);
+                inputChannel.Writer.TryWrite((idx, jobs[idx]));
             }
-            channel.Writer.Complete();
+            inputChannel.Writer.Complete();
 
-            await Task.WhenAll(workers).ConfigureAwait(false);
+            var readyForUsbChannel = Channel.CreateBounded<CompletedSyncJob>(new BoundedChannelOptions(readyQueueCapacity)
+            {
+                SingleWriter = false,
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.Wait
+            });
 
-            var orderedSucceeded = succeededJobs.OrderBy(x => x.Job.TrackId).ToArray();
-            if (orderedSucceeded.Length == 0)
+            var errors = new ConcurrentBag<string>(planningErrors);
+            var writtenTracks = new List<(int OrderIndex, AudioTrackDto Track)>(jobs.Count);
+            int encodedCounter = 0;
+            int writtenCounter = 0;
+
+            void PublishPipelineProgress(string currentTitle)
+            {
+                int enc = Volatile.Read(ref encodedCounter);
+                int wr = Volatile.Read(ref writtenCounter);
+                double pct = Math.Min(90.0, Math.Round(((enc * 55.0) + (wr * 35.0)) / jobs.Count, 1));
+                _eventBus?.Publish(new TransferProgressEvent(
+                    jobId,
+                    Math.Max(enc, wr),
+                    jobs.Count,
+                    currentTitle,
+                    pct));
+            }
+
+            using var pipelineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            CancellationToken pipeCt = pipelineCts.Token;
+
+            // COD-46: Run managed encoder workers on dedicated ThreadPriority.BelowNormal background threads
+            // (preserving Environment.ProcessorCount - 1 concurrency and keeping .NET ThreadPool, UI,
+            // playback, and the USB consumer thread clean at Normal priority).
+            var producerWorkers = Enumerable.Range(0, workerCount).Select(workerIndex =>
+            {
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var workerThread = new Thread(() =>
+                {
+                    try
+                    {
+                        while (inputChannel.Reader.WaitToReadAsync(pipeCt).AsTask().GetAwaiter().GetResult())
+                        {
+                            while (inputChannel.Reader.TryRead(out var entry))
+                            {
+                                var (orderIndex, job) = entry;
+                                pipeCt.ThrowIfCancellationRequested();
+
+                                var trReq = new TranscodeRequest(
+                                    SourceFilePath: job.Request.SourceFilePath,
+                                    StagingOutputPath: job.StagedOmaPath,
+                                    TargetCodec: job.Request.TargetCodec,
+                                    TargetBitrateKbps: job.Request.TargetBitrateKbps,
+                                    EncryptionMode: job.EncryptionMode,
+                                    TrackId: job.TrackId,
+                                    HardwareDeviceKey: device.HardwareDvIdKey,
+                                    Tags: job.Tags,
+                                    Ea3BlockSize: job.EncryptionMode == OmaEncryptionMode.MagicGateLsi_0x0001 ? 2048 : 1024,
+                                    RecycledMagicGateSlot: job.RecycledSlot,
+                                    DeviceEkb00010021Bytes: job.EkbBytes,
+                                    OutputInMemoryOnly: true);
+
+                                var result = codec.ProcessToOmaAsync(trReq, pipeCt).GetAwaiter().GetResult();
+                                Interlocked.Increment(ref encodedCounter);
+
+                                if (result.Success)
+                                {
+                                    byte[] omaBytes = result.InMemoryOmaBytes
+                                        ?? File.ReadAllBytes(result.OutputOmaPath);
+
+                                    PublishPipelineProgress(job.Tags.Title);
+                                    readyForUsbChannel.Writer.WriteAsync(
+                                        new CompletedSyncJob(orderIndex, job, result, omaBytes),
+                                        pipeCt).AsTask().GetAwaiter().GetResult();
+                                }
+                                else
+                                {
+                                    errors.Add($"{Path.GetFileName(job.Request.SourceFilePath)}: {result.ErrorMessage ?? "Transcode failed"}");
+                                    PublishPipelineProgress(job.Tags.Title);
+                                }
+                            }
+                        }
+
+                        tcs.TrySetResult();
+                    }
+                    catch (OperationCanceledException oce)
+                    {
+                        tcs.TrySetCanceled(oce.CancellationToken.CanBeCanceled ? oce.CancellationToken : pipeCt);
+                    }
+                    catch (Exception ex)
+                    {
+                        pipelineCts.Cancel();
+                        tcs.TrySetException(ex);
+                    }
+                })
+                {
+                    IsBackground = true,
+                    Name = $"Apollo-CodecWorker-{workerIndex + 1}"
+                };
+
+                try
+                {
+                    workerThread.Priority = ThreadPriority.BelowNormal;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    // Best-effort OS priority lowering on non-Windows hosts.
+                }
+
+                workerThread.Start();
+                return tcs.Task;
+            }).ToArray();
+
+            var producersCoordinator = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.WhenAll(producerWorkers).ConfigureAwait(false);
+                    readyForUsbChannel.Writer.TryComplete();
+                }
+                catch (OperationCanceledException)
+                {
+                    readyForUsbChannel.Writer.TryComplete();
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    pipelineCts.Cancel();
+                    readyForUsbChannel.Writer.TryComplete(ex);
+                    throw;
+                }
+            }, CancellationToken.None);
+
+            // Single USB Writer Consumer (Concurrency = 1): begins flushing Track 1 immediately while CPU workers encode 2..N.
+            var usbConsumer = Task.Run(async () =>
+            {
+                try
+                {
+                    await foreach (var item in readyForUsbChannel.Reader.ReadAllAsync(pipeCt).ConfigureAwait(false))
+                    {
+                        pipeCt.ThrowIfCancellationRequested();
+                        string relDevicePath = $"OMGAUDIO/10F{item.Job.TrackId / 256:X2}/1{item.Job.TrackId:X7}.OMA";
+                        await transport.WriteFileAtomicAsync(device, relDevicePath, item.OmaBytes, pipeCt).ConfigureAwait(false);
+
+                        Interlocked.Increment(ref writtenCounter);
+                        PublishPipelineProgress(item.Job.Tags.Title);
+
+                        writtenTracks.Add((
+                            item.OrderIndex,
+                            new AudioTrackDto(
+                                TrackId: item.Job.TrackId,
+                                Title: item.Job.Tags.Title.Trim(),
+                                Artist: item.Job.Tags.Artist.Trim(),
+                                Album: item.Job.Tags.Album.Trim(),
+                                Genre: item.Job.Tags.Genre.Trim(),
+                                SortTitle: null,
+                                TrackNumber: item.Job.Tags.TrackNumber ?? 0,
+                                Year: item.Job.Tags.Year ?? 0,
+                                DurationMs: item.Result.DurationMs,
+                                FrameCount: item.Result.FrameCount,
+                                Codec: item.Job.Request.TargetCodec,
+                                BitrateKbps: item.Job.Request.TargetBitrateKbps,
+                                EncryptionMode: item.Job.EncryptionMode,
+                                FilePropertiesBigEndian: ((uint)item.Job.Request.TargetCodec << 24) | item.Result.CodecParams24,
+                                LsiKeyring48: item.Result.LsiKeyring48,
+                                FileSizeBytes: item.OmaBytes.Length,
+                                GroupName: string.IsNullOrWhiteSpace(item.Job.Request.GroupName) ? null : item.Job.Request.GroupName.Trim(),
+                                MaclistEntry8: item.Result.MaclistEntry8,
+                                TargetPositionIndex: item.Job.Request.TargetPositionIndex)));
+                    }
+                }
+                catch
+                {
+                    pipelineCts.Cancel();
+                    throw;
+                }
+            }, pipeCt);
+
+            await Task.WhenAll(producersCoordinator, usbConsumer).ConfigureAwait(false);
+
+            if (writtenTracks.Count == 0)
             {
                 return new SyncBatchResult(0, errors.Count, Array.Empty<AudioTrackDto>(), errors.ToArray());
             }
 
-            // Stage -> Device flush first; single atomic .DAT commit at the very end.
-            var addedTracks = new List<AudioTrackDto>(orderedSucceeded.Length);
-            for (int i = 0; i < orderedSucceeded.Length; i++)
-            {
-                var (job, res) = orderedSucceeded[i];
-                ct.ThrowIfCancellationRequested();
-                byte[] omaBytes = await File.ReadAllBytesAsync(res.OutputOmaPath, ct).ConfigureAwait(false);
-                string relDevicePath = $"OMGAUDIO/10F{job.TrackId / 256:X2}/1{job.TrackId:X7}.OMA";
-                await transport.WriteFileAtomicAsync(device, relDevicePath, omaBytes, ct).ConfigureAwait(false);
-
-                _eventBus?.Publish(new TransferProgressEvent(
-                    jobId,
-                    i + 1,
-                    orderedSucceeded.Length,
-                    job.Tags.Title,
-                    Math.Round(55.0 + ((i + 1) * 35.0 / orderedSucceeded.Length), 1)));
-
-                addedTracks.Add(new AudioTrackDto(
-                    TrackId: job.TrackId,
-                    Title: job.Tags.Title.Trim(),
-                    Artist: job.Tags.Artist.Trim(),
-                    Album: job.Tags.Album.Trim(),
-                    Genre: job.Tags.Genre.Trim(),
-                    SortTitle: null,
-                    TrackNumber: job.Tags.TrackNumber ?? 0,
-                    Year: job.Tags.Year ?? 0,
-                    DurationMs: res.DurationMs,
-                    FrameCount: res.FrameCount,
-                    Codec: job.Request.TargetCodec,
-                    BitrateKbps: job.Request.TargetBitrateKbps,
-                    EncryptionMode: job.EncryptionMode,
-                    FilePropertiesBigEndian: ((uint)job.Request.TargetCodec << 24) | res.CodecParams24,
-                    LsiKeyring48: res.LsiKeyring48,
-                    FileSizeBytes: omaBytes.Length,
-                    GroupName: string.IsNullOrWhiteSpace(job.Request.GroupName) ? null : job.Request.GroupName.Trim(),
-                    MaclistEntry8: res.MaclistEntry8,
-                    TargetPositionIndex: job.Request.TargetPositionIndex));
-            }
+            // Deterministic ordering by original batch request order before single atomic OMGAUDIO .DAT commit.
+            var addedTracks = writtenTracks
+                .OrderBy(x => x.OrderIndex)
+                .Select(x => x.Track)
+                .ToList();
 
             _eventBus?.Publish(new TransferProgressEvent(
                 jobId,
-                orderedSucceeded.Length,
-                orderedSucceeded.Length,
+                addedTracks.Count,
+                addedTracks.Count,
                 "OMGAUDIO Tables",
                 95.0));
 
@@ -709,8 +839,8 @@ public sealed class FileManagerCoordinator
 
             _eventBus?.Publish(new TransferProgressEvent(
                 jobId,
-                orderedSucceeded.Length,
-                orderedSucceeded.Length,
+                addedTracks.Count,
+                addedTracks.Count,
                 "OMGAUDIO Tables",
                 100.0));
 

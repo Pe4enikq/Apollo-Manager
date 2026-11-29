@@ -552,9 +552,7 @@ public sealed class RadialGlassRingControl : Control
         context.Custom(new RingDrawOp(
             new Rect(Bounds.Size),
             batch,
-            sectors,
             prevBatch,
-            prevSectors,
             IsDark,
             (float)_expandT,
             (float)_liveSwapT,
@@ -567,9 +565,7 @@ public sealed class RadialGlassRingControl : Control
     private sealed class RingDrawOp(
         Rect bounds,
         AeroSkiaHelpers.RefCountedSectorBatch? sectorBatch,
-        IReadOnlyList<AeroSkiaHelpers.CachedSectorItem> cachedSectors,
         AeroSkiaHelpers.RefCountedSectorBatch? prevSectorBatch,
-        IReadOnlyList<AeroSkiaHelpers.CachedSectorItem> prevCachedSectors,
         bool isDark,
         float expandT,
         float liveSwapT,
@@ -635,13 +631,12 @@ public sealed class RadialGlassRingControl : Control
         {
             var batch = Volatile.Read(ref _sectorBatch);
             var sectors = batch?.TryAcquire();
-            if (batch is not null && sectors is null)
+            var prevBatch = Volatile.Read(ref _prevSectorBatch);
+            var prevSectors = prevBatch?.TryAcquire();
+            if (sectors is null && prevSectors is null)
             {
                 return;
             }
-
-            var prevBatch = Volatile.Read(ref _prevSectorBatch);
-            var prevSectors = prevBatch?.TryAcquire();
             try
             {
                 if (context.TryGetFeature(typeof(ISkiaSharpApiLeaseFeature)) is not ISkiaSharpApiLeaseFeature leaseFeature)
@@ -652,35 +647,35 @@ public sealed class RadialGlassRingControl : Control
                 using var lease = leaseFeature.Lease();
                 var canvas = lease.SkCanvas;
 
-            float scale = 0.54f + 0.46f * expandT;
+                float scale = 0.54f + 0.46f * expandT;
 
-            canvas.Save();
-            canvas.Translate((float)Center, (float)Center);
-            canvas.Scale(scale);
-            canvas.Translate(-(float)Center, -(float)Center);
+                canvas.Save();
+                canvas.Translate((float)Center, (float)Center);
+                canvas.Scale(scale);
+                canvas.Translate(-(float)Center, -(float)Center);
 
-            // Crossfade previous ring state out on live USB connect/disconnect
-            if (liveSwapT < 0.99f && prevCachedSectors.Count > 0)
-            {
-                float fadeOut = expandT * (1f - liveSwapT);
-                if (fadeOut > 0.02f)
+                // Crossfade previous ring state out on live USB connect/disconnect (strictly from acquired batch)
+                if (liveSwapT < 0.99f && prevSectors is { Count: > 0 })
                 {
-                    DrawSectorBatch(canvas, prevCachedSectors, hoverValues, isDark, fadeOut);
+                    float fadeOut = expandT * (1f - liveSwapT);
+                    if (fadeOut > 0.02f)
+                    {
+                        DrawSectorBatch(canvas, prevSectors, hoverValues, isDark, fadeOut);
+                    }
                 }
-            }
 
-            float fadeIn = expandT * Math.Clamp(liveSwapT, 0f, 1f);
-            if (fadeIn > 0.01f)
-            {
-                DrawSectorBatch(canvas, cachedSectors, hoverValues, isDark, fadeIn);
-            }
+                float fadeIn = expandT * Math.Clamp(liveSwapT, 0f, 1f);
+                if (fadeIn > 0.01f && sectors is { Count: > 0 })
+                {
+                    DrawSectorBatch(canvas, sectors, hoverValues, isDark, fadeIn);
+                }
 
-            canvas.Restore();
+                canvas.Restore();
 
-            if (tooltipCategories is { Count: > 0 } && expandT > 0.7f)
-            {
-                DrawCategoryTooltip(canvas, cursorPos, tooltipSector, tooltipCategories, isDark);
-            }
+                if (tooltipCategories is { Count: > 0 } && expandT > 0.7f)
+                {
+                    DrawCategoryTooltip(canvas, cursorPos, tooltipSector, tooltipCategories, isDark);
+                }
             }
             finally
             {

@@ -655,62 +655,227 @@ public sealed partial class WalkmanBackendService : IAsyncDisposable
         return $"{stem}.NWM";
     }
 
-    public async Task<TranscodeResult> TranscodeOfflineAudioAsync(
+    public sealed record ExportTrackResult(
+        bool Success,
+        string OutputPath,
+        string? ErrorMessage);
+
+    /// <summary>
+    /// Exports a track from a connected Walkman (or local folder) to a PC destination directory
+    /// strictly off the UI thread, enforcing DRM ProtectedLock safety and hardware DvID/EKB decryption.
+    /// </summary>
+    public Task<ExportTrackResult> ExportTrackToPcFolderAsync(
+        AudioTrackItem track,
+        string destinationDirectory,
+        uint? sourceHardwareDeviceKey = null,
+        bool preferMp3ForAtrac = false,
+        CancellationToken ct = default)
+    {
+        return Task.Run(async () =>
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (track.ProtectedLock)
+            {
+                return new ExportTrackResult(
+                    false,
+                    string.Empty,
+                    $"'{track.Title}' is DRM-protected and cannot be exported.");
+            }
+
+            if (string.IsNullOrWhiteSpace(track.SourceFilePath) || !File.Exists(track.SourceFilePath))
+            {
+                return new ExportTrackResult(
+                    false,
+                    string.Empty,
+                    $"Source audio file for '{track.Title}' was not found on disk.");
+            }
+
+            Directory.CreateDirectory(destinationDirectory);
+            string safeBase = SanitizeFileName(string.IsNullOrWhiteSpace(track.Title)
+                ? Path.GetFileNameWithoutExtension(track.SourceFilePath)
+                : track.Title);
+            string srcExt = Path.GetExtension(track.SourceFilePath).ToLowerInvariant();
+
+            if (srcExt is ".oma" or ".aa3" or ".omg")
+            {
+                await EnsureOfflineToolsLoadedAsync(ct).ConfigureAwait(false);
+                var codecService = _orchestrator.ResolveRequiredEngine<ICodecService>();
+                var cryptoService = _orchestrator.TryResolveEngine<IOpenMgCryptoService>();
+
+                bool isMp3Payload = track.Format.Contains("MP3", StringComparison.OrdinalIgnoreCase);
+                if (cryptoService is not null)
+                {
+                    try
+                    {
+                        byte[] probeHeader = await ReadFilePrefixSafeAsync(track.SourceFilePath, 8192, ct).ConfigureAwait(false);
+                        if (probeHeader.Length >= 96)
+                        {
+                            var hdr = cryptoService.ParseHeader(probeHeader);
+                            if (hdr.IsCopyProtected)
+                            {
+                                return new ExportTrackResult(
+                                    false,
+                                    string.Empty,
+                                    $"'{track.Title}' is marked copy-protected in its EA3 header and cannot be exported.");
+                            }
+
+                            isMp3Payload = hdr.CodecId == AudioCodecId.Mp3;
+                        }
+                    }
+                    catch
+                    {
+                        // Fall back to track.Format hint when header probe is inconclusive.
+                    }
+                }
+
+                string targetExt = isMp3Payload || preferMp3ForAtrac ? ".mp3" : ".wav";
+                string outPath = ResolveUniqueFilePath(destinationDirectory, safeBase, targetExt);
+
+                bool extracted = await codecService.ExtractFromOmaAsync(
+                    track.SourceFilePath,
+                    outPath,
+                    sourceHardwareDeviceKey,
+                    ct).ConfigureAwait(false);
+
+                return extracted && File.Exists(outPath)
+                    ? new ExportTrackResult(true, outPath, null)
+                    : new ExportTrackResult(false, outPath, $"Failed to decrypt or decode '{track.Title}'.");
+            }
+
+            // Standard PC-to-PC file copy (atomic via temp file).
+            string destExt = string.IsNullOrWhiteSpace(srcExt) ? ".mp3" : srcExt;
+            string copyPath = ResolveUniqueFilePath(destinationDirectory, safeBase, destExt);
+            string tempCopy = copyPath + ".tmp";
+            try
+            {
+                await using (var srcStream = new FileStream(track.SourceFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                await using (var dstStream = new FileStream(tempCopy, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.Asynchronous))
+                {
+                    await srcStream.CopyToAsync(dstStream, 65536, ct).ConfigureAwait(false);
+                    await dstStream.FlushAsync(ct).ConfigureAwait(false);
+                }
+
+                File.Move(tempCopy, copyPath, overwrite: true);
+                return new ExportTrackResult(true, copyPath, null);
+            }
+            catch
+            {
+                if (File.Exists(tempCopy))
+                {
+                    try { File.Delete(tempCopy); } catch { }
+                }
+                throw;
+            }
+        }, ct);
+    }
+
+    private static async Task<byte[]> ReadFilePrefixSafeAsync(string filePath, int maxBytes, CancellationToken ct)
+    {
+        await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous);
+        int toRead = (int)Math.Min(fs.Length, maxBytes);
+        byte[] buf = new byte[toRead];
+        int offset = 0;
+        while (offset < toRead)
+        {
+            int n = await fs.ReadAsync(buf.AsMemory(offset, toRead - offset), ct).ConfigureAwait(false);
+            if (n == 0) break;
+            offset += n;
+        }
+        return offset == toRead ? buf : buf[..offset];
+    }
+
+    private static string ResolveUniqueFilePath(string directory, string safeBaseName, string extension)
+    {
+        string candidate = Path.Combine(directory, $"{safeBaseName}{extension}");
+        if (!File.Exists(candidate))
+        {
+            return candidate;
+        }
+
+        for (int i = 2; i < 10000; i++)
+        {
+            string numbered = Path.Combine(directory, $"{safeBaseName} ({i}){extension}");
+            if (!File.Exists(numbered))
+            {
+                return numbered;
+            }
+        }
+
+        return Path.Combine(directory, $"{safeBaseName}_{Guid.NewGuid():N}{extension}");
+    }
+
+    /// <summary>
+    /// Converts a local or Walkman audio track offline strictly on a background thread pool worker
+    /// so the Avalonia UI thread never blocks during CPU-bound ATRAC3+/MP3/FLAC/WAV encoding (COD-43).
+    /// </summary>
+    public Task<TranscodeResult> TranscodeOfflineAudioAsync(
         AudioTrackItem source,
         string outputDirectory,
         TargetCodec targetCodec,
         int bitrateKbps,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        uint? sourceHardwareDeviceKey = null)
     {
-        if (string.IsNullOrWhiteSpace(source.SourceFilePath) || !File.Exists(source.SourceFilePath))
+        return Task.Run(async () =>
         {
-            return new TranscodeResult(false, string.Empty, 0, 0, 0, "Sample track has no physical audio file on disk.");
-        }
+            ct.ThrowIfCancellationRequested();
 
-        await EnsureOfflineToolsLoadedAsync(ct).ConfigureAwait(false);
-        var codecService = _orchestrator.ResolveRequiredEngine<ICodecService>();
-        Directory.CreateDirectory(outputDirectory);
+            if (string.IsNullOrWhiteSpace(source.SourceFilePath) || !File.Exists(source.SourceFilePath))
+            {
+                return new TranscodeResult(false, string.Empty, 0, 0, 0, "Sample track has no physical audio file on disk.");
+            }
 
-        string safeName = SanitizeFileName(source.Title);
-        string ext = ConverterStateLogic.GetOutputExtension(targetCodec);
-        string outPath = Path.Combine(outputDirectory, $"{safeName}{ext}");
+            if (source.ProtectedLock)
+            {
+                return new TranscodeResult(false, string.Empty, 0, 0, 0, $"'{source.Title}' is DRM-protected and cannot be converted.");
+            }
 
-        if (targetCodec == TargetCodec.Aal)
-        {
-            return new TranscodeResult(false, string.Empty, 0, 0, 0, "AAL (ATRAC Advanced Lossless) is import/decode-only; no open-source AAL encoder exists.");
-        }
+            if (targetCodec == TargetCodec.Aal)
+            {
+                return new TranscodeResult(false, string.Empty, 0, 0, 0, "AAL (ATRAC Advanced Lossless) is import/decode-only; no open-source AAL encoder exists.");
+            }
 
-        var mappedCodec = targetCodec switch
-        {
-            TargetCodec.Atrac3Plus => AudioCodecId.Atrac3Plus,
-            TargetCodec.Atrac3 => AudioCodecId.Atrac3,
-            TargetCodec.Atrac1 => AudioCodecId.Atrac1,
-            TargetCodec.Mp3 => AudioCodecId.Mp3,
-            TargetCodec.Wav => AudioCodecId.LinearPcm,
-            TargetCodec.Flac => AudioCodecId.LinearPcm,
-            _ => AudioCodecId.Atrac3Plus
-        };
+            await EnsureOfflineToolsLoadedAsync(ct).ConfigureAwait(false);
+            var codecService = _orchestrator.ResolveRequiredEngine<ICodecService>();
+            Directory.CreateDirectory(outputDirectory);
 
-        var tags = new Ea3TagMetadata(
-            Title: source.Title,
-            Artist: source.Artist,
-            Album: source.Album,
-            Genre: source.Folder,
-            Year: source.Year > 0 ? source.Year : null,
-            TrackNumber: null,
-            DurationMs: (uint)Math.Max(0, source.DurationSec * 1000));
+            string safeName = SanitizeFileName(source.Title);
+            string ext = ConverterStateLogic.GetOutputExtension(targetCodec);
+            string outPath = Path.Combine(outputDirectory, $"{safeName}{ext}");
 
-        var request = new TranscodeRequest(
-            SourceFilePath: source.SourceFilePath,
-            StagingOutputPath: outPath,
-            TargetCodec: mappedCodec,
-            TargetBitrateKbps: bitrateKbps,
-            EncryptionMode: OmaEncryptionMode.Unprotected_0xFFFF,
-            TrackId: 1,
-            HardwareDeviceKey: null,
-            Tags: tags);
+            var mappedCodec = targetCodec switch
+            {
+                TargetCodec.Atrac3Plus => AudioCodecId.Atrac3Plus,
+                TargetCodec.Atrac3 => AudioCodecId.Atrac3,
+                TargetCodec.Atrac1 => AudioCodecId.Atrac1,
+                TargetCodec.Mp3 => AudioCodecId.Mp3,
+                TargetCodec.Wav => AudioCodecId.LinearPcm,
+                TargetCodec.Flac => AudioCodecId.LinearPcm,
+                _ => AudioCodecId.Atrac3Plus
+            };
 
-        return await codecService.ProcessToOmaAsync(request, ct).ConfigureAwait(false);
+            var tags = new Ea3TagMetadata(
+                Title: source.Title,
+                Artist: source.Artist,
+                Album: source.Album,
+                Genre: source.Folder,
+                Year: source.Year > 0 ? source.Year : null,
+                TrackNumber: null,
+                DurationMs: (uint)Math.Max(0, source.DurationSec * 1000));
+
+            var request = new TranscodeRequest(
+                SourceFilePath: source.SourceFilePath,
+                StagingOutputPath: outPath,
+                TargetCodec: mappedCodec,
+                TargetBitrateKbps: bitrateKbps,
+                EncryptionMode: OmaEncryptionMode.Unprotected_0xFFFF,
+                TrackId: 1,
+                HardwareDeviceKey: sourceHardwareDeviceKey,
+                Tags: tags);
+
+            return await codecService.ProcessToOmaAsync(request, ct).ConfigureAwait(false);
+        }, ct);
     }
 
     public sealed record LocalTrackMetadataPatch(
@@ -734,8 +899,9 @@ public sealed partial class WalkmanBackendService : IAsyncDisposable
 
     public static readonly HashSet<string> SupportedAudioExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".mp3", ".flac", ".wav", ".ogg", ".opus",
-        ".oma", ".aa3", ".omg"
+        ".mp3", ".flac", ".wav", ".m4a", ".aac", ".alac", ".wma", ".aiff", ".aif",
+        ".ogg", ".opus", ".wv", ".ape",
+        ".oma", ".aa3", ".omg", ".at3", ".at9", ".aea"
     };
 
     private static string ResolveDisplayFormatFromExtension(string ext) => ext.ToLowerInvariant() switch

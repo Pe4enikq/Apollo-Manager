@@ -525,7 +525,11 @@ internal sealed class FlacWaveStream : WaveStream
             for (int ch = 0; ch < _channels; ch++)
             {
                 int v = _channelBuffers[ch][s];
-                if (sr > 0) v >>= sr;
+                if (sr > 0)
+                {
+                    long rounded = ((long)v + (1L << (sr - 1))) >> sr;
+                    v = (int)Math.Clamp(rounded, short.MinValue, short.MaxValue);
+                }
                 else if (sl > 0) v <<= sl;
                 short c = (short)Math.Clamp(v, short.MinValue, short.MaxValue);
                 _pcmFrameBuffer[dst++] = (byte)(c & 0xFF);

@@ -571,7 +571,7 @@
       <Border Grid.Column="4" Classes="glass-frosted" Padding="16">
         <Grid RowDefinitions="Auto,12,*">
           <StackPanel Grid.Row="0" Spacing="8">
-            <Grid ColumnDefinitions="*,Auto,6,Auto">
+            <Grid ColumnDefinitions="*,Auto,6,Auto,6,Auto">
               <TextBlock Grid.Column="0"
                          Text="IMPORT DESTINATION"
                          Classes="pane-section-header"
@@ -588,7 +588,20 @@
                 </StackPanel>
               </Button>
               <Button Grid.Column="3"
+                      Classes="glass-clear"
+                      IsEnabled="{Binding IsFileTransferUnlocked}"
+                      Command="{Binding BrowseFmLocationCommand}"
+                      CommandParameter="right"
+                      Padding="9,4"
+                      ToolTip.Tip="Choose a local PC destination folder for player export">
+                <StackPanel Orientation="Horizontal" Spacing="5">
+                  <ctrl:StrokeIcon Data="{x:Static ctrl:AeroIcons.FolderOpen}" Width="12" Height="12" />
+                  <TextBlock Text="Browse..." FontSize="11" FontWeight="Medium" />
+                </StackPanel>
+              </Button>
+              <Button Grid.Column="5"
                       Classes="metal-button"
+                      IsVisible="{Binding HasDestDeviceSummary}"
                       IsEnabled="{Binding IsFileTransferUnlocked}"
                       Width="28"
                       Height="28"

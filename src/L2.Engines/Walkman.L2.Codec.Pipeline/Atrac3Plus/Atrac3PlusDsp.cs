@@ -27,9 +27,8 @@ internal sealed class Atrac3PlusChannelDsp
     private readonly double[] _pcmHistory = new double[PqmfOverlap + FrameSamples];
     private readonly double[,] _mdctPrevLeft = new double[NumSubbands, SubbandSamples];
     private readonly double[] _prevBlockDb = new double[NumSubbands];
-    private readonly int[] _prevGainNumPoints = new int[NumSubbands];
-    private readonly int[,] _prevGainLevCode = new int[NumSubbands, 7];
-    private readonly int[,] _prevGainLocCode = new int[NumSubbands, 7];
+    private readonly double[] _prevTailRms = new double[NumSubbands];
+    private readonly double[] _prevSubbandPeak = new double[NumSubbands];
 
     // Preallocated scratch buffers (per-channel single-threaded encode)
     private readonly double[] _subbands = new double[NumSubbands * SubbandSamples];
@@ -55,7 +54,8 @@ internal sealed class Atrac3PlusChannelDsp
         int[,]? gainNumPoints = null,
         int[,,]? gainLevCode = null,
         int[,,]? gainLocCode = null,
-        int ch = 0)
+        int ch = 0,
+        int bitrateKbps = 352)
     {
         if (pcm2048.Length != FrameSamples)
         {
@@ -109,25 +109,48 @@ internal sealed class Atrac3PlusChannelDsp
             bool isTransient = DetectTransient(b, sbSpan);
             wndSteep16[b] = isTransient;
 
-            // Emit previous frame's gain points (aligned to _mdctPrevLeft[b, 0..127])
+            // Compute left overlap peak so Tier-2 gain pre-scaling respects MDCT headroom
+            double prevLeftPeak = 0.0;
+            for (int i = 0; i < SubbandSamples; i++)
+            {
+                double a = Math.Abs(_mdctPrevLeft[b, i]);
+                if (a > prevLeftPeak) prevLeftPeak = a;
+            }
+
+            // Detect and apply frame-aligned bidirectional Tier-2 gain pre-scaling on current subband block
+            double invGcScale = DetectAndPreScaleGain(b, sbSpan, prevLeftPeak, bitrateKbps, out int gainLev0, out int gainLoc0);
+
+            // Save post-prescaled tail RMS & peak for next frame's boundary attack/decay detection
+            double tailSq = 0.0;
+            for (int i = 96; i < SubbandSamples; i++) tailSq += sbSpan[i] * sbSpan[i];
+            _prevTailRms[b] = Math.Sqrt(tailSq / 32.0);
+            double postPeak = 0.0;
+            for (int i = 0; i < SubbandSamples; i++)
+            {
+                double a = Math.Abs(sbSpan[i]);
+                if (a > postPeak) postPeak = a;
+            }
+            _prevSubbandPeak[b] = postPeak;
+
+            // Emit current frame's gain point directly into frame f (exact inverse of ff_atrac_gain_compensation)
             if (gainNumPoints is not null && gainLevCode is not null && gainLocCode is not null)
             {
-                int prevN = _prevGainNumPoints[b];
-                gainNumPoints[ch, b] = prevN;
-                for (int p = 0; p < prevN; p++)
+                if (gainLev0 != 6 && gainLev0 >= 0)
                 {
-                    gainLevCode[ch, b, p] = _prevGainLevCode[b, p];
-                    gainLocCode[ch, b, p] = _prevGainLocCode[b, p];
+                    gainNumPoints[ch, b] = 1;
+                    gainLevCode[ch, b, 0] = gainLev0;
+                    gainLocCode[ch, b, 0] = gainLoc0;
+                }
+                else
+                {
+                    gainNumPoints[ch, b] = 0;
                 }
             }
 
-            // Detect and apply Tier-2 gain pre-scaling on current subband block for next frame's left overlap
-            DetectAndPreScaleGain(b, sbSpan);
-
-            // Load left overlap half saved from previous frame
+            // Load left overlap half saved from previous frame, compensated by invGcScale = 1 / s_gc(f)
             for (int i = 0; i < SubbandSamples; i++)
             {
-                _mdctWork[i] = _mdctPrevLeft[b, i];
+                _mdctWork[i] = _mdctPrevLeft[b, i] * invGcScale;
             }
 
             if (!isTransient)
@@ -184,6 +207,13 @@ internal sealed class Atrac3PlusChannelDsp
 
     private bool DetectTransient(int subband, ReadOnlySpan<double> samples128)
     {
+        // Match Sony SonicStage empirical invariant: 0.00% wnd_steep on SB 1..15 (Gain Control handles HF transients
+        // without sacrificing 256-sample MDCT frequency selectivity); gate SB 0 with audible -48 dBFS floor.
+        if (subband > 0)
+        {
+            return false;
+        }
+
         double prevDb = _prevBlockDb[subband];
         bool transient = false;
 
@@ -200,7 +230,7 @@ internal sealed class Atrac3PlusChannelDsp
 
             double rms = Math.Sqrt(energy / 16.0);
             double db = 20.0 * Math.Log10(rms + 1e-12);
-            if (db - prevDb > 16.0 || prevDb - db > 20.0)
+            if (rms >= 130.0 && (db - prevDb > 18.0 || prevDb - db > 22.0))
             {
                 transient = true;
             }
@@ -212,9 +242,34 @@ internal sealed class Atrac3PlusChannelDsp
         return transient;
     }
 
-    private void DetectAndPreScaleGain(int subband, Span<double> samples128)
+    private double DetectAndPreScaleGain(
+        int subband,
+        Span<double> samples128,
+        double prevLeftPeak,
+        int bitrateKbps,
+        out int lev0Out,
+        out int loc0Out)
     {
-        _prevGainNumPoints[subband] = 0;
+        lev0Out = 6;
+        loc0Out = 0;
+
+        // Low-bitrate guard (<= 128 kbps): cap Mode 0 Gain Control to SB 0..10 with higher jump threshold
+        // to avoid burning ~3.4% of frame bits on HF gain headers.
+        bool isLowBitrate = bitrateKbps <= 128;
+        if (isLowBitrate && subband > 10)
+        {
+            return 1.0;
+        }
+
+        double attackThresholdDb = isLowBitrate ? 13.0 : 10.5;
+        double decayThresholdDb = isLowBitrate ? 14.0 : 11.5;
+
+        double frameMax = 0.0;
+        for (int i = 0; i < SubbandSamples; i++)
+        {
+            double a = Math.Abs(samples128[i]);
+            if (a > frameMax) frameMax = a;
+        }
 
         Span<double> slotRms = stackalloc double[32];
         for (int s = 0; s < 32; s++)
@@ -229,53 +284,159 @@ internal sealed class Atrac3PlusChannelDsp
             slotRms[s] = Math.Sqrt(sumSq * 0.25);
         }
 
-        double preMaxRms = slotRms[0];
-        int attackSlot = -1;
-        double attackJumpDb = 0.0;
+        double prevTailRms = _prevTailRms[subband];
+        double prevPeak = _prevSubbandPeak[subband];
 
-        for (int s = 1; s <= 30; s++)
+        // Case A: Mid-frame OR Boundary Pre-Attack Boost (lev0 in 7..11 => decoder attenuates pre-echo by 2^(6-lev0))
+        if (frameMax >= 80.0)
         {
-            if (slotRms[s] > 1e-4)
+            int bestLoc = -1;
+            double bestJumpDb = 0.0;
+
+            // A1: Frame-boundary attack (loc = 0): quiet previous tail -> loud start of current frame [0..2]
+            double startPeakRms = Math.Max(slotRms[0], Math.Max(slotRms[1], slotRms[2]));
+            if (startPeakRms >= 100.0 && prevPeak > 1e-3)
             {
-                double jumpDb = 20.0 * Math.Log10(slotRms[s] / (preMaxRms + 1e-12));
-                if (jumpDb > 18.0)
+                double bndJump = 20.0 * Math.Log10(startPeakRms / Math.Max(prevTailRms, 2.0));
+                if (bndJump > attackThresholdDb)
                 {
-                    attackSlot = s;
-                    attackJumpDb = jumpDb;
-                    break;
+                    bestLoc = 0;
+                    bestJumpDb = bndJump;
                 }
             }
-            if (slotRms[s] > preMaxRms)
+
+            // A2: Mid-frame attack (loc in 1..30): compare 4-slot lookahead peak against strict pre-attack max
+            double preMaxRms = Math.Max(prevTailRms * 0.7, slotRms[0]);
+            for (int s = 1; s <= 30; s++)
             {
-                preMaxRms = slotRms[s];
+                double postPeak = slotRms[s];
+                int endLook = Math.Min(31, s + 3);
+                for (int k = s + 1; k <= endLook; k++)
+                {
+                    if (slotRms[k] > postPeak) postPeak = slotRms[k];
+                }
+
+                if (postPeak >= 90.0)
+                {
+                    double jumpDb = 20.0 * Math.Log10(postPeak / Math.Max(preMaxRms, 2.0));
+                    if (jumpDb > attackThresholdDb && jumpDb > bestJumpDb + 1.5)
+                    {
+                        bestLoc = s;
+                        bestJumpDb = jumpDb;
+                    }
+                }
+
+                if (slotRms[s] > preMaxRms)
+                {
+                    preMaxRms = slotRms[s];
+                }
+            }
+
+            if (bestLoc >= 0)
+            {
+                int rampStart = bestLoc * 4;
+                double prePeak = 0.0;
+                for (int i = 0; i < rampStart; i++)
+                {
+                    double a = Math.Abs(samples128[i]);
+                    if (a > prePeak) prePeak = a;
+                }
+                double rampHeadPeak = Math.Abs(samples128[rampStart]);
+                double preCap = Math.Min(frameMax * 0.90, 26000.0);
+
+                int lev0 = Math.Clamp(6 + (int)Math.Floor((bestJumpDb - 6.0) / 6.0205999), 7, 11);
+                double boost = 1.0;
+                while (lev0 >= 7)
+                {
+                    double candBoost = Math.Pow(2.0, lev0 - 6);
+                    bool rampOk = bestLoc > 0 || (rampHeadPeak * candBoost <= 28000.0);
+                    if (prePeak * candBoost <= preCap && prevLeftPeak * candBoost < 2.2 && rampOk)
+                    {
+                        boost = candBoost;
+                        break;
+                    }
+                    lev0--;
+                }
+
+                if (lev0 >= 7)
+                {
+                    ApplyGainPreScale(samples128, bestLoc, boost);
+                    lev0Out = lev0;
+                    loc0Out = bestLoc;
+                    return boost;
+                }
             }
         }
 
-        if (attackSlot < 1)
+        // Case B: Post-Transient Decay / Loud-Left-Overlap Attenuation (lev0 in 1..5)
+        // Crushes 40ms post-echo when frame f-1 had a loud hit and the current frame is quiet.
+        if (prevPeak >= 120.0 && prevPeak > frameMax * 2.2)
         {
-            return;
+            double ratio = prevPeak / Math.Max(frameMax, 20.0);
+            int lev0 = Math.Clamp(6 - (int)Math.Round(Math.Log2(ratio)), 1, 5);
+            if (lev0 <= 5)
+            {
+                double atten = Math.Pow(2.0, lev0 - 6); // 0.5 .. 0.03125
+                ApplyGainPreScale(samples128, 0, atten);
+                lev0Out = lev0;
+                loc0Out = 0;
+                return atten;
+            }
         }
 
-        int lev0 = Math.Clamp(6 + (int)Math.Floor((attackJumpDb - 12.0) / 6.0205999), 7, 10);
-        double boost = Math.Pow(2.0, lev0 - 6);
+        // Case C: Mid-frame Decay Attenuation (loud early slots [0..s] followed by quiet tail [s+2..31])
+        if (frameMax >= 120.0)
+        {
+            double tailMaxRms = slotRms[31];
+            int bestDecLoc = -1;
+            double bestDropDb = 0.0;
+            for (int s = 28; s >= 2; s--)
+            {
+                if (slotRms[s + 1] > tailMaxRms) tailMaxRms = slotRms[s + 1];
+                if (slotRms[s] >= 120.0)
+                {
+                    double dropDb = 20.0 * Math.Log10(slotRms[s] / Math.Max(tailMaxRms, 2.0));
+                    if (dropDb > decayThresholdDb)
+                    {
+                        bestDecLoc = s + 1;
+                        bestDropDb = dropDb;
+                        break;
+                    }
+                }
+            }
 
-        int rampStart = attackSlot * 4;
+            if (bestDecLoc >= 2 && bestDecLoc <= 30)
+            {
+                int lev0 = Math.Clamp(6 - (int)Math.Floor((bestDropDb - 6.0) / 6.0205999), 2, 5);
+                if (lev0 <= 5)
+                {
+                    double atten = Math.Pow(2.0, lev0 - 6);
+                    ApplyGainPreScale(samples128, bestDecLoc, atten);
+                    lev0Out = lev0;
+                    loc0Out = bestDecLoc;
+                    return atten;
+                }
+            }
+        }
+
+        return 1.0;
+    }
+
+    private static void ApplyGainPreScale(Span<double> samples128, int loc, double invGcScale)
+    {
+        int rampStart = loc * 4;
         for (int i = 0; i < rampStart; i++)
         {
-            samples128[i] *= boost;
+            samples128[i] *= invGcScale;
         }
 
-        double stepFactor = Math.Pow(1.0 / boost, 0.25);
-        double g = boost;
+        double stepFactor = Math.Pow(1.0 / invGcScale, 0.25);
+        double g = invGcScale;
         for (int i = 0; i < 4; i++)
         {
             samples128[rampStart + i] *= g;
             g *= stepFactor;
         }
-
-        _prevGainNumPoints[subband] = 1;
-        _prevGainLevCode[subband, 0] = lev0;
-        _prevGainLocCode[subband, 0] = attackSlot;
     }
 
     private void RunMdct256(ReadOnlySpan<double> u256, Span<double> out128)

@@ -735,17 +735,16 @@ public sealed class MilestoneM4NwmAndUiLogicTests
             Assert.False(firstRunVm.IsOpenMgRuntimePromptOpen);
             Assert.Equal(UploadMode.Auto, firstRunVm.FmUploadMode);
 
-            // COD-26 + COD-37: ATRAC3 / ATRAC1 target codecs are gated to ATRAC3+ for v0.1.1b (including persisted preferences)
+            // COD-26 + COD-39: ATRAC3 / ATRAC1 offline converter codecs are active in v0.2.0b
             firstRunVm.SetConverterCodecCommand.Execute(TargetCodec.Atrac3);
-            Assert.Equal(TargetCodec.Atrac3Plus, firstRunVm.ConvTargetCodec);
-            Assert.False(firstRunVm.IsTargetAtrac3);
-            Assert.False(firstRunVm.ShowAtrac3Bitrates);
-            Assert.Equal(BitrateOption.K256, firstRunVm.ConvBitrate);
+            Assert.Equal(TargetCodec.Atrac3, firstRunVm.ConvTargetCodec);
+            Assert.True(firstRunVm.IsTargetAtrac3);
+            Assert.True(firstRunVm.ShowAtrac3Bitrates);
 
             firstRunVm.SetConverterCodecCommand.Execute(TargetCodec.Atrac1);
-            Assert.Equal(TargetCodec.Atrac3Plus, firstRunVm.ConvTargetCodec);
-            Assert.False(firstRunVm.IsTargetAtrac1);
-            Assert.False(firstRunVm.ShowAtrac1Bitrate);
+            Assert.Equal(TargetCodec.Atrac1, firstRunVm.ConvTargetCodec);
+            Assert.True(firstRunVm.IsTargetAtrac1);
+            Assert.True(firstRunVm.ShowAtrac1Bitrate);
 
             firstRunVm.SetConverterCodecCommand.Execute(TargetCodec.Mp3);
             Assert.Equal(TargetCodec.Mp3, firstRunVm.ConvTargetCodec);
@@ -757,7 +756,6 @@ public sealed class MilestoneM4NwmAndUiLogicTests
                 suppressSettingsSave: false,
                 settingsDirectoryOverride: tempDir);
             Assert.Equal(TargetCodec.Mp3, reloadedCodecVm.ConvTargetCodec);
-            Assert.Equal(BitrateOption.K256, reloadedCodecVm.ConvBitrate);
         }
         finally
         {
@@ -772,18 +770,18 @@ public sealed class MilestoneM4NwmAndUiLogicTests
     public void Ui22_BottomTransferDockSanitizesRawPathsAndStderrAndKeepsSingleLine()
     {
         string rawStderrError =
-            "Transcode failed for V:\\works\\Personal Projects\\Apollo project\\test folder\\sample.wav\r\n" +
+            "Transcode failed for D:\\Samples\\ApolloTest\\sample.wav\r\n" +
             "Stderr: ffmpeg version 6.1 Copyright (c) 2000-2023\r\n" +
-            "Error opening input file V:\\works\\Personal Projects\\Apollo project\\test folder\\sample.wav";
+            "Error opening input file D:\\Samples\\ApolloTest\\sample.wav";
 
         string sanitized = MainWindowViewModel.SanitizeTransferErrorForDock(rawStderrError);
         Assert.DoesNotContain("\n", sanitized);
         Assert.DoesNotContain("\r", sanitized);
-        Assert.DoesNotContain("V:\\", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("D:\\", sanitized, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Stderr:", sanitized, StringComparison.OrdinalIgnoreCase);
         Assert.Equal("Audio encoder failed — hover for details", sanitized);
 
-        string rawGenericPathError = "Could not open file C:\\Users\\ilyal\\Music\\Track 01.mp3 for writing";
+        string rawGenericPathError = "Could not open file C:\\Users\\example\\Music\\Track 01.mp3 for writing";
         string genericSanitized = MainWindowViewModel.SanitizeTransferErrorForDock(rawGenericPathError);
         Assert.DoesNotContain("C:\\", genericSanitized, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("\n", genericSanitized);

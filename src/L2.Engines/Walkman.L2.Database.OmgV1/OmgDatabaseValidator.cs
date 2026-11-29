@@ -108,6 +108,11 @@ internal static class OmgDatabaseValidator
         foreach (var tr in activeTracks)
         {
             var cap = profile.Codecs.FirstOrDefault(c => c.Codec == tr.Codec);
+            if (profile.Codecs.Count > 0 && cap is null)
+            {
+                throw new InvalidOperationException(
+                    $"Pre-commit validation failed: TrackId={tr.TrackId} uses unsupported codec {tr.Codec} for {profile.SeriesId}.");
+            }
             if (cap is not null && tr.Codec == AudioCodecId.Mp3 && cap.RequiredEncryption != tr.EncryptionMode)
             {
                 throw new InvalidOperationException(
@@ -132,6 +137,11 @@ internal static class OmgDatabaseValidator
             if (codec is null) continue;
 
             var cap = profile.Codecs.FirstOrDefault(c => c.Codec == codec);
+            if (profile.Codecs.Count > 0 && cap is null)
+            {
+                throw new InvalidOperationException(
+                    $"Pre-commit validation failed: TrackId={i + 1} in 04CNTINF uses unsupported codec {codec} for {profile.SeriesId}.");
+            }
             if (cap is not null && (ushort)cap.RequiredEncryption != encId)
             {
                 if (codec == AudioCodecId.Mp3)

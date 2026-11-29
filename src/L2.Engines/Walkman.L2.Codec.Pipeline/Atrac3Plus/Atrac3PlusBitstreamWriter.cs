@@ -249,7 +249,7 @@ internal static class Atrac3PlusBitstreamWriter
             int prev = 0;
             for (int p = 0; p < npts; p++)
             {
-                int loc = Math.Clamp(plan.GainLocCode[ch, sb, p], p == 0 ? 1 : prev + 1, 30);
+                int loc = Math.Clamp(plan.GainLocCode[ch, sb, p], p == 0 ? 0 : prev + 1, 30);
                 if (p == 0 || prev < 15)
                 {
                     writer?.WriteBits((uint)loc, 5);

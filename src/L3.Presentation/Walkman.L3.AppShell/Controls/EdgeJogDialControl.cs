@@ -684,9 +684,7 @@ public sealed class EdgeJogDialControl : Control
             DeviceConnected,
             ActiveModuleId,
             batch,
-            sectors,
             orbHolder,
-            orbImage,
             hoverSnapshot,
             _hoverKind,
             _orbHoverT,
@@ -702,9 +700,7 @@ public sealed class EdgeJogDialControl : Control
         bool deviceConnected,
         string activeModuleId,
         AeroSkiaHelpers.RefCountedSectorBatch? sectorBatch,
-        IReadOnlyList<AeroSkiaHelpers.CachedSectorItem> cachedSectors,
         AeroSkiaHelpers.RefCountedSkImage? orbHolder,
-        SKImage? orbImage,
         IReadOnlyDictionary<string, float> hoverValues,
         DialHoverKind hoverKind,
         float orbHoverT,
@@ -768,13 +764,12 @@ public sealed class EdgeJogDialControl : Control
         {
             var batch = Volatile.Read(ref _sectorBatch);
             var sectors = batch?.TryAcquire();
-            if (batch is not null && sectors is null)
+            var orbHolder = Volatile.Read(ref _orbHolder);
+            var acquiredOrb = orbHolder?.TryAcquire();
+            if (sectors is null && acquiredOrb is null)
             {
                 return;
             }
-
-            var orbHolder = Volatile.Read(ref _orbHolder);
-            var acquiredOrb = orbHolder?.TryAcquire();
             try
             {
                 if (context.TryGetFeature(typeof(ISkiaSharpApiLeaseFeature)) is not ISkiaSharpApiLeaseFeature leaseFeature)
@@ -785,76 +780,76 @@ public sealed class EdgeJogDialControl : Control
                 using var lease = leaseFeature.Lease();
                 var canvas = lease.SkCanvas;
 
-            float cy = (float)Bounds.Height * 0.5f;
-            float cx = openT * ExpandedCenterX;
-            float fanT = Math.Clamp(openT * fanSwapT, 0f, 1f);
+                float cy = (float)Bounds.Height * 0.5f;
+                float cx = openT * ExpandedCenterX;
+                float fanT = Math.Clamp(openT * fanSwapT, 0f, 1f);
 
-            // 1. Right-side concentric optical glass fan
-            if (fanT > 0.02f && cachedSectors.Count > 0)
-            {
-                float fanSlide = (1f - fanT) * -48f;
-                float fanScale = 0.72f + 0.28f * fanT;
-
-                canvas.Save();
-                canvas.Translate(fanSlide + ExpandedCenterX, cy);
-                canvas.Scale(fanScale);
-                canvas.Translate(-ExpandedCenterX, -cy);
-
-                foreach (var cached in cachedSectors)
+                // 1. Right-side concentric optical glass fan (strictly from acquired sector batch)
+                if (fanT > 0.02f && sectors is { Count: > 0 })
                 {
-                    var sec = cached.Sector;
-                    bool isActive = IsSectorActive(sec.Module, activeModuleId);
-                    float hoverT = hoverValues.GetValueOrDefault(sec.Module.Id);
-                    AeroSkiaHelpers.DrawCachedGlassSector(
-                        canvas,
-                        cached,
-                        hoverT,
-                        isActive,
-                        isDark,
-                        opacity: fanT);
+                    float fanSlide = (1f - fanT) * -48f;
+                    float fanScale = 0.72f + 0.28f * fanT;
 
-                    var (tx, ty) = AeroSkiaHelpers.ComputePopOffset(sec, hoverT, isActive);
+                    canvas.Save();
+                    canvas.Translate(fanSlide + ExpandedCenterX, cy);
+                    canvas.Scale(fanScale);
+                    canvas.Translate(-ExpandedCenterX, -cy);
 
-                    // 2. Pre-baked horizontal (0 deg) neon-under-frosted-glass icon (strictly hover-only)
-                    if (hoverT > 0.01f && cached.NeonGlowImage is not null)
+                    foreach (var cached in sectors)
                     {
-                        using var neonPaint = new SKPaint
+                        var sec = cached.Sector;
+                        bool isActive = IsSectorActive(sec.Module, activeModuleId);
+                        float hoverT = hoverValues.GetValueOrDefault(sec.Module.Id);
+                        AeroSkiaHelpers.DrawCachedGlassSector(
+                            canvas,
+                            cached,
+                            hoverT,
+                            isActive,
+                            isDark,
+                            opacity: fanT);
+
+                        var (tx, ty) = AeroSkiaHelpers.ComputePopOffset(sec, hoverT, isActive);
+
+                        // 2. Pre-baked horizontal (0 deg) neon-under-frosted-glass icon (strictly hover-only)
+                        if (hoverT > 0.01f && cached.NeonGlowImage is not null)
                         {
-                            IsAntialias = true,
-                            Color = new SKColor(255, 255, 255, (byte)Math.Round(255 * hoverT * fanT))
-                        };
-                        canvas.DrawImage(cached.NeonGlowImage, cached.NeonOriginX + tx, cached.NeonOriginY + ty, neonPaint);
+                            using var neonPaint = new SKPaint
+                            {
+                                IsAntialias = true,
+                                Color = new SKColor(255, 255, 255, (byte)Math.Round(255 * hoverT * fanT))
+                            };
+                            canvas.DrawImage(cached.NeonGlowImage, cached.NeonOriginX + tx, cached.NeonOriginY + ty, neonPaint);
+                        }
+
+                        // 3. Separate 2x supersampled rotated label drawn ON TOP of both glass and neon glow
+                        if (cached.LabelImage is not null)
+                        {
+                            using var lblPaint = new SKPaint
+                            {
+                                IsAntialias = true,
+                                FilterQuality = SKFilterQuality.Medium,
+                                Color = new SKColor(255, 255, 255, (byte)Math.Round(255 * fanT))
+                            };
+                            var lblRect = new SKRect(
+                                cached.LabelOriginX + tx,
+                                cached.LabelOriginY + ty,
+                                cached.LabelOriginX + tx + cached.LabelLogicalW,
+                                cached.LabelOriginY + ty + cached.LabelLogicalH);
+                            canvas.DrawImage(cached.LabelImage, lblRect, lblPaint);
+                        }
                     }
 
-                    // 3. Separate 2x supersampled rotated label drawn ON TOP of both glass and neon glow
-                    if (cached.LabelImage is not null)
-                    {
-                        using var lblPaint = new SKPaint
-                        {
-                            IsAntialias = true,
-                            FilterQuality = SKFilterQuality.Medium,
-                            Color = new SKColor(255, 255, 255, (byte)Math.Round(255 * fanT))
-                        };
-                        var lblRect = new SKRect(
-                            cached.LabelOriginX + tx,
-                            cached.LabelOriginY + ty,
-                            cached.LabelOriginX + tx + cached.LabelLogicalW,
-                            cached.LabelOriginY + ty + cached.LabelLogicalH);
-                        canvas.DrawImage(cached.LabelImage, lblRect, lblPaint);
-                    }
+                    canvas.Restore();
                 }
 
-                canvas.Restore();
-            }
+                // 2. Full / Half Metallic Jog Dial Orb (strictly from acquired orb image)
+                DrawDialOrb(canvas, cx, cy, acquiredOrb);
 
-            // 2. Full / Half Metallic Jog Dial Orb
-            DrawDialOrb(canvas, cx, cy);
-
-            // 3. Fixed non-overlapping category hover tooltip
-            if (isOpen && openT > 0.75f && fanSwapT > 0.75f && tooltipCategories is { Count: > 0 })
-            {
-                DrawTooltip(canvas, ExpandedCenterX + DialRadius + 24f, 18f, tooltipCategories);
-            }
+                // 3. Fixed non-overlapping category hover tooltip
+                if (isOpen && openT > 0.75f && fanSwapT > 0.75f && tooltipCategories is { Count: > 0 })
+                {
+                    DrawTooltip(canvas, ExpandedCenterX + DialRadius + 24f, 18f, tooltipCategories);
+                }
             }
             finally
             {
@@ -863,13 +858,13 @@ public sealed class EdgeJogDialControl : Control
             }
         }
 
-        private void DrawDialOrb(SKCanvas canvas, float cx, float cy)
+        private void DrawDialOrb(SKCanvas canvas, float cx, float cy, SKImage? acquiredOrb)
         {
-            if (orbImage is not null)
+            if (acquiredOrb is not null)
             {
                 float half = DialRadius + OrbPad;
                 using var imgPaint = new SKPaint { IsAntialias = true, FilterQuality = SKFilterQuality.Medium };
-                canvas.DrawImage(orbImage, new SKRect(cx - half, cy - half, cx + half, cy + half), imgPaint);
+                canvas.DrawImage(acquiredOrb, new SKRect(cx - half, cy - half, cx + half, cy + half), imgPaint);
             }
 
             using (var rim = new SKPaint

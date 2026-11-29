@@ -459,9 +459,7 @@ public sealed class MetallicMedallionControl : Control
             _collapseHoverT,
             (float)_clock.Elapsed.TotalSeconds,
             medallionHolder,
-            medallionImg,
-            plusHolder,
-            plusImg));
+            plusHolder));
     }
 
     private sealed class MedallionDrawOp(
@@ -477,9 +475,7 @@ public sealed class MetallicMedallionControl : Control
         float collapseHoverT,
         float timeSec,
         AeroSkiaHelpers.RefCountedSkImage? medallionHolder,
-        SKImage? medallionImage,
-        AeroSkiaHelpers.RefCountedSkImage? plusHolder,
-        SKImage? plusImage) : ICustomDrawOperation
+        AeroSkiaHelpers.RefCountedSkImage? plusHolder) : ICustomDrawOperation
     {
         private AeroSkiaHelpers.RefCountedSkImage? _medallionHolder = medallionHolder;
         private AeroSkiaHelpers.RefCountedSkImage? _plusHolder = plusHolder;
@@ -526,13 +522,12 @@ public sealed class MetallicMedallionControl : Control
         {
             var medHolder = Volatile.Read(ref _medallionHolder);
             var acquiredMed = medHolder?.TryAcquire();
-            if (medHolder is not null && acquiredMed is null)
+            var plHolder = Volatile.Read(ref _plusHolder);
+            var acquiredPlus = plHolder?.TryAcquire();
+            if (acquiredMed is null && acquiredPlus is null)
             {
                 return;
             }
-
-            var plHolder = Volatile.Read(ref _plusHolder);
-            var acquiredPlus = plHolder?.TryAcquire();
             try
             {
                 if (context.TryGetFeature(typeof(ISkiaSharpApiLeaseFeature)) is not ISkiaSharpApiLeaseFeature leaseFeature)
@@ -549,8 +544,8 @@ public sealed class MetallicMedallionControl : Control
                 canvas.Scale(scale);
                 canvas.Translate(-CenterX, -CenterY);
 
-                DrawPlusButton(canvas, acquiredPlus ?? plusImage);
-                DrawMainMedallion(canvas, acquiredMed ?? medallionImage);
+                DrawPlusButton(canvas, acquiredPlus);
+                DrawMainMedallion(canvas, acquiredMed);
                 if (expandT > 0.05f)
                 {
                     DrawCollapseChevron(canvas);

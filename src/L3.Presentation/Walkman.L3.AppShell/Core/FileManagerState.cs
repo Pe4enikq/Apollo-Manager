@@ -65,11 +65,34 @@ public static class FileManagerStateLogic
         new("ATRAC3+ 256k", AudioCodecId.Atrac3Plus, 256),
         new("ATRAC3+ 192k", AudioCodecId.Atrac3Plus, 192),
         new("ATRAC3+ 128k", AudioCodecId.Atrac3Plus, 128),
+        new("ATRAC3 132k (LP2)", AudioCodecId.Atrac3, 132),
+        new("ATRAC3 66k (LP4)", AudioCodecId.Atrac3, 66),
+        new("ATRAC1 292k (SP)", AudioCodecId.Atrac1, 292),
         new("MP3 320k CBR", AudioCodecId.Mp3, 320),
         new("MP3 192k CBR", AudioCodecId.Mp3, 192),
         new("AAL (Import-Only)", AudioCodecId.Atrac3PlusLossless, 1411),
         new("Linear PCM", AudioCodecId.LinearPcm, 1411)
     ];
+
+    public static IReadOnlyList<CustomCodecSpec> GetSupportedCustomCodecSpecs(WalkmanDeviceSummary? device)
+    {
+        if (device?.LiveIdentity?.Profile.Codecs is { Count: > 0 } profileCodecs)
+        {
+            var allowed = new HashSet<AudioCodecId>(profileCodecs.Select(c => c.Codec));
+            var filtered = CustomCodecSpecs
+                .Where(s => s.Codec is AudioCodecId.Atrac3PlusLossless or AudioCodecId.Atrac3Lossless || allowed.Contains(s.Codec))
+                .ToArray();
+            if (filtered.Length > 0)
+            {
+                return filtered;
+            }
+        }
+
+        // Default flash/HDD Walkman safe set (excludes MiniDisc-only ATRAC1 to prevent 'CANT PLAY')
+        return CustomCodecSpecs
+            .Where(s => s.Codec != AudioCodecId.Atrac1)
+            .ToArray();
+    }
 
     public static FileManagerTransferConfig SwapTransferEndpoints(FileManagerTransferConfig config) =>
         config with

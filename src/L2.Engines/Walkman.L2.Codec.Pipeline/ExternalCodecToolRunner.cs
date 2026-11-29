@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 
 namespace Walkman.L2.Codec.Pipeline;
@@ -36,6 +37,65 @@ internal static class ExternalCodecToolRunner
 
     public static async Task RunProcessAsync(string exePath, IReadOnlyList<string> arguments, CancellationToken ct)
     {
+        using var process = StartBelowNormalProcess(exePath, arguments);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromMinutes(5));
+        CancellationToken effectiveCt = timeoutCts.Token;
+
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(effectiveCt);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(effectiveCt);
+
+        try
+        {
+            await process.WaitForExitAsync(effectiveCt).ConfigureAwait(false);
+            string stdout = await stdoutTask.ConfigureAwait(false);
+            string stderr = await stderrTask.ConfigureAwait(false);
+
+            if (process.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"External tool '{Path.GetFileName(exePath)}' exited with code {process.ExitCode}. Stderr: {stderr} Stdout: {stdout}");
+            }
+        }
+        finally
+        {
+            TerminateProcessTreeBestEffort(process);
+        }
+    }
+
+    public static async Task<byte[]> RunProcessStdoutBytesAsync(string exePath, IReadOnlyList<string> arguments, CancellationToken ct)
+    {
+        using var process = StartBelowNormalProcess(exePath, arguments);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromMinutes(5));
+        CancellationToken effectiveCt = timeoutCts.Token;
+
+        using var stdoutMs = new MemoryStream(capacity: 262144);
+        Task copyStdoutTask = process.StandardOutput.BaseStream.CopyToAsync(stdoutMs, bufferSize: 65536, effectiveCt);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(effectiveCt);
+
+        try
+        {
+            await Task.WhenAll(copyStdoutTask, stderrTask).ConfigureAwait(false);
+            await process.WaitForExitAsync(effectiveCt).ConfigureAwait(false);
+            string stderr = await stderrTask.ConfigureAwait(false);
+
+            if (process.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"External tool '{Path.GetFileName(exePath)}' exited with code {process.ExitCode}. Stderr: {stderr}");
+            }
+
+            return stdoutMs.ToArray();
+        }
+        finally
+        {
+            TerminateProcessTreeBestEffort(process);
+        }
+    }
+
+    private static Process StartBelowNormalProcess(string exePath, IReadOnlyList<string> arguments)
+    {
         var psi = new ProcessStartInfo
         {
             FileName = exePath,
@@ -51,44 +111,40 @@ internal static class ExternalCodecToolRunner
             psi.ArgumentList.Add(arg);
         }
 
-        using var process = Process.Start(psi)
+        var process = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to launch external codec process '{exePath}'.");
 
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromMinutes(5));
-        CancellationToken effectiveCt = timeoutCts.Token;
-
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(effectiveCt);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(effectiveCt);
-
+        // Keep external codec CLIs (vgmstream-cli.exe, atracdenc.exe) at BelowNormal so UI, audio playback,
+        // and USB transfers remain responsive even under multi-worker saturation.
         try
         {
-            await process.WaitForExitAsync(effectiveCt).ConfigureAwait(false);
+            process.PriorityClass = ProcessPriorityClass.BelowNormal;
         }
-        catch (OperationCanceledException)
+        catch (InvalidOperationException)
         {
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-            }
-            catch
-            {
-                // Best-effort process tree termination on cancellation/timeout.
-            }
-
-            throw;
+            // Process may exit before priority adjustment completes.
+        }
+        catch (Win32Exception)
+        {
+            // Best-effort OS priority lowering; ignore exit/access races.
         }
 
-        string stdout = await stdoutTask.ConfigureAwait(false);
-        string stderr = await stderrTask.ConfigureAwait(false);
+        return process;
+    }
 
-        if (process.ExitCode != 0)
+    private static void TerminateProcessTreeBestEffort(Process process)
+    {
+        try
         {
-            throw new InvalidOperationException(
-                $"External tool '{Path.GetFileName(exePath)}' exited with code {process.ExitCode}. Stderr: {stderr} Stdout: {stdout}");
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(3000);
+            }
+        }
+        catch
+        {
+            // Best-effort process tree termination on cancellation, timeout, or exception.
         }
     }
 }

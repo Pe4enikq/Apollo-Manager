@@ -227,13 +227,11 @@ public sealed class BrushedMetalPanel : Decorator
     private sealed class MetalPanelDrawOp : ICustomDrawOperation
     {
         private AeroSkiaHelpers.RefCountedSkImage? _holder;
-        private readonly SKImage? _image;
 
         public MetalPanelDrawOp(Rect bounds, AeroSkiaHelpers.RefCountedSkImage holder)
         {
             Bounds = bounds;
-            _image = holder.TryAcquire();
-            _holder = _image is not null ? holder : null;
+            _holder = holder.TryAcquire() is not null ? holder : null;
         }
 
         public Rect Bounds { get; }
@@ -243,13 +241,27 @@ public sealed class BrushedMetalPanel : Decorator
 
         public void Render(ImmediateDrawingContext context)
         {
-            if (_image is null || context.TryGetFeature(typeof(ISkiaSharpApiLeaseFeature)) is not ISkiaSharpApiLeaseFeature leaseFeature)
+            var holder = Volatile.Read(ref _holder);
+            var image = holder?.TryAcquire();
+            if (image is null)
             {
                 return;
             }
 
-            using var lease = leaseFeature.Lease();
-            lease.SkCanvas.DrawImage(_image, -ShadowPad, -ShadowPad);
+            try
+            {
+                if (context.TryGetFeature(typeof(ISkiaSharpApiLeaseFeature)) is not ISkiaSharpApiLeaseFeature leaseFeature)
+                {
+                    return;
+                }
+
+                using var lease = leaseFeature.Lease();
+                lease.SkCanvas.DrawImage(image, -ShadowPad, -ShadowPad);
+            }
+            finally
+            {
+                holder!.Release();
+            }
         }
     }
 }

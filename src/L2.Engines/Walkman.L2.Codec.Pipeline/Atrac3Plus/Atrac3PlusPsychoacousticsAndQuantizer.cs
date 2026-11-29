@@ -106,7 +106,15 @@ internal sealed class Atrac3PlusQuantizer
             {
                 if (qu >= initialNumQu || _quEnergy[ch, qu] <= _maskFloor[ch, qu] * 0.25)
                 {
-                    _baseWl[ch, qu] = 0;
+                    // Prevent HF band flickering (wl=0 dropouts) at >=192 kbps when band has audible energy
+                    if (qu < initialNumQu && preset.BitrateKbps >= 192 && _quEnergy[ch, qu] > QuAthFloor[qu] * 0.05)
+                    {
+                        _baseWl[ch, qu] = qu <= 27 ? 2 : 1;
+                    }
+                    else
+                    {
+                        _baseWl[ch, qu] = 0;
+                    }
                 }
                 else
                 {
@@ -121,7 +129,7 @@ internal sealed class Atrac3PlusQuantizer
         int bestDelta = -7;
         for (int delta = 7; delta >= -7; delta--)
         {
-            ApplyWordLengthOffset(plan, initialNumQu, delta);
+            ApplyWordLengthOffset(plan, initialNumQu, delta, preset.BitrateKbps);
             int totalBits = Atrac3PlusBitstreamWriter.MeasureFrameBits(plan);
             if (totalBits <= maxFrameBits)
             {
@@ -130,7 +138,7 @@ internal sealed class Atrac3PlusQuantizer
             }
         }
 
-        ApplyWordLengthOffset(plan, initialNumQu, bestDelta);
+        ApplyWordLengthOffset(plan, initialNumQu, bestDelta, preset.BitrateKbps);
 
         // If still over budget (or room left to upgrade important QUs), refine greedily
         int curBits = Atrac3PlusBitstreamWriter.MeasureFrameBits(plan);
@@ -140,7 +148,7 @@ internal sealed class Atrac3PlusQuantizer
         }
         else
         {
-            UpgradeWithRemainingBudget(plan, maxFrameBits);
+            UpgradeWithRemainingBudget(plan, maxFrameBits, preset.BitrateKbps);
         }
 
         // Final safety check on ValidNumQuDescending if an extreme frame still overshoots
@@ -194,11 +202,38 @@ internal sealed class Atrac3PlusQuantizer
 
             _quEnergy[ch, qu] = energy;
 
-            double clippedPeak = Math.Min(1.0, peak);
+            double effPeak = Math.Min(1.0, peak / 1.08);
             int sfIdx = 0;
-            while (sfIdx < 63 && Atrac3PlusTables.ScaleTable[sfIdx] < clippedPeak)
+            while (sfIdx < 63 && Atrac3PlusTables.ScaleTable[sfIdx] < effPeak)
             {
                 sfIdx++;
+            }
+
+            // MSE-optimal scale factor refinement: test sfIdx - 1 (matching SonicStage's tighter sf selection)
+            if (sfIdx > 0 && peak > 1e-7)
+            {
+                double sc0 = Atrac3PlusTables.ScaleTable[sfIdx];
+                double sc1 = Atrac3PlusTables.ScaleTable[sfIdx - 1];
+                if (peak <= sc1 * 1.18)
+                {
+                    double step = Atrac3PlusTables.MantissaStepTable[6];
+                    double invStep = 1.0 / step;
+                    double mse0 = 0.0, mse1 = 0.0;
+                    for (int k = start; k < end; k++)
+                    {
+                        double v = spec[k];
+                        int q0 = Math.Clamp((int)Math.Round((v / sc0) * invStep, MidpointRounding.ToEven), -15, 15);
+                        double d0 = v - q0 * sc0 * step;
+                        mse0 += d0 * d0;
+                        int q1 = Math.Clamp((int)Math.Round((v / sc1) * invStep, MidpointRounding.ToEven), -15, 15);
+                        double d1 = v - q1 * sc1 * step;
+                        mse1 += d1 * d1;
+                    }
+                    if (mse1 < mse0)
+                    {
+                        sfIdx--;
+                    }
+                }
             }
 
             sfOut[ch, qu] = sfIdx;
@@ -249,7 +284,7 @@ internal sealed class Atrac3PlusQuantizer
 
                 for (int i = 0; i < nspecs; i++)
                 {
-                    double norm = Math.Clamp(spec[start + i] * invScale, -0.999999, 0.999999);
+                    double norm = spec[start + i] * invScale;
                     int q = (int)Math.Round(norm * invStep, MidpointRounding.ToEven);
                     _cachedQ[ch, w, qu, i] = Math.Clamp(q, -maxMag, maxMag);
                 }
@@ -343,7 +378,25 @@ internal sealed class Atrac3PlusQuantizer
         return bits;
     }
 
-    private void ApplyWordLengthOffset(Atrac3PlusFramePlan plan, int numQu, int delta)
+    private static int MaxWlForQu(int bitrateKbps, int qu)
+    {
+        // Sony SonicStage parity HF bit taper: lock 0-8.3 kHz (QU 0..21) at wl=7 first,
+        // tapering 8.3-22 kHz (QU 22..31) so vocal presence & sibilance bands never starve.
+        // Leftover bits in passes 3..4 still upgrade QU 22..31 up to wl=7 whenever frame budget allows.
+        if (bitrateKbps <= 128) return qu >= 24 ? 2 : qu >= 20 ? 3 : qu >= 16 ? 5 : 7;
+        if (bitrateKbps <= 160) return qu >= 25 ? 2 : qu >= 22 ? 4 : qu >= 18 ? 5 : 7;
+        if (bitrateKbps <= 256) return qu >= 27 ? 2 : qu >= 25 ? 4 : qu >= 23 ? 5 : 7;
+        if (bitrateKbps <= 320) return qu >= 28 ? 3 : qu >= 26 ? 4 : qu >= 24 ? 5 : qu >= 22 ? 6 : 7;
+        // 352 kbps: protect 0-8.3 kHz (QU 0..21) at wl=7 first; taper 8.3-22 kHz gracefully
+        if (qu >= 31) return 2;
+        if (qu >= 28) return 3;
+        if (qu >= 26) return 4;
+        if (qu >= 24) return 5;
+        if (qu >= 22) return 6;
+        return 7;
+    }
+
+    private void ApplyWordLengthOffset(Atrac3PlusFramePlan plan, int numQu, int delta, int bitrateKbps)
     {
         plan.NumQu = numQu;
         for (int ch = 0; ch < 2; ch++)
@@ -358,7 +411,8 @@ internal sealed class Atrac3PlusQuantizer
                     continue;
                 }
 
-                int targetW = Math.Clamp(_baseWl[ch, qu] + delta, 0, 7);
+                int maxW = MaxWlForQu(bitrateKbps, qu);
+                int targetW = Math.Clamp(_baseWl[ch, qu] + delta, 0, maxW);
                 while (targetW > 0 && _cachedCt[ch, qu, tt, targetW] < 0)
                 {
                     targetW--;
@@ -421,32 +475,33 @@ internal sealed class Atrac3PlusQuantizer
         }
     }
 
-    private void UpgradeWithRemainingBudget(Atrac3PlusFramePlan plan, int maxFrameBits)
+    private void UpgradeWithRemainingBudget(Atrac3PlusFramePlan plan, int maxFrameBits, int bitrateKbps)
     {
-        // Greedily lift active low/mid QUs up to wl=7 while spare bit budget allows
-        for (int pass = 0; pass < 3; pass++)
+        // Pass 0: lock core vocal/sibilance band QU 0..21 (0-8.3 kHz) up to MaxWlForQu first
+        // Pass 1..2: bring QU 0..NumQu-1 up to MaxWlForQu
+        // Pass 3..4: spend leftover spare bits upgrading any audible QU up to wl=7
+        for (int pass = 0; pass < 5; pass++)
         {
             bool changed = false;
-            for (int qu = 0; qu < plan.NumQu; qu++)
+            int quLimit = pass == 0 ? Math.Min(plan.NumQu, 22) : plan.NumQu;
+            for (int qu = 0; qu < quLimit; qu++)
             {
-                // Keep Sony's 15.16 kHz high-frequency gate unless energy in QU >= 27 is significant
-                if (qu >= 27 && _baseWl[0, qu] == 0 && _baseWl[1, qu] == 0)
-                {
-                    continue;
-                }
-
+                int capW = pass < 3 ? MaxWlForQu(bitrateKbps, qu) : 7;
                 for (int ch = 0; ch < 2; ch++)
                 {
                     int curW = plan.Wl[ch, qu];
-                    if (curW >= 7 || (_baseWl[ch, qu] == 0 && curW == 0)) continue;
+                    if (curW >= capW || (curW == 0 && _quEnergy[ch, qu] <= QuAthFloor[qu] * 0.05))
+                    {
+                        continue;
+                    }
 
                     int nextW = curW + 1;
                     int tt = plan.TableType[ch];
-                    while (nextW <= 7 && _cachedCt[ch, qu, tt, nextW] < 0)
+                    while (nextW <= capW && _cachedCt[ch, qu, tt, nextW] < 0)
                     {
                         nextW++;
                     }
-                    if (nextW > 7) continue;
+                    if (nextW > capW) continue;
 
                     int prevCt = plan.CodeTab[ch, qu];
                     int prevUsed = plan.UsedQu;
@@ -469,7 +524,7 @@ internal sealed class Atrac3PlusQuantizer
                 }
             }
 
-            if (!changed) break;
+            if (!changed && pass >= 2) break;
         }
     }
 
@@ -563,13 +618,13 @@ internal sealed class Atrac3PlusQuantizer
             double centerBin = 0.5 * (Atrac3PlusTables.QuantUnitToSpecPos[qu] + Atrac3PlusTables.QuantUnitToSpecPos[qu + 1] - 1);
             double f = Math.Max(20.0, (centerBin + 0.5) * 22050.0 / 2048.0);
             double fk = f / 1000.0;
-            // Cap high-frequency Terhardt rise so >15 kHz bands remain encodable at 128-352 kbps
+            // Cap high-frequency Terhardt rise and align -26 dB offset to normalized MDCT bin energy
             double athDb = Math.Min(
-                42.0,
+                24.0,
                 3.64 * Math.Pow(fk, -0.8)
                 - 6.5 * Math.Exp(-0.6 * Math.Pow(fk - 3.3, 2.0))
                 + 0.001 * Math.Pow(fk, 4.0));
-            double relDb = athDb - 102.0;
+            double relDb = athDb - 128.0;
             floor[qu] = Math.Pow(10.0, relDb / 10.0) * (Atrac3PlusTables.QuantUnitToSpecPos[qu + 1] - Atrac3PlusTables.QuantUnitToSpecPos[qu]);
         }
 

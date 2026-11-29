@@ -267,8 +267,8 @@ public sealed class MilestoneM35Atrac3PlusAndMagicGateTests
         var codebaseRoot = ArchitectureDependencyTests.FindCodebaseRoot();
         var solutionRoot = Path.GetFullPath(Path.Combine(codebaseRoot, ".."));
         var signalsDir = Path.Combine(solutionRoot, "test folder", "re_test_signals");
-        var ffmpegExe = Path.Combine(solutionRoot, "extra apps", "re-tools", "ffmpeg", "ffmpeg-9.0.2-essentials_build", "bin", "ffmpeg.exe");
-        bool hasFfmpeg = File.Exists(ffmpegExe);
+        var ffmpegExe = Environment.GetEnvironmentVariable("APOLLO_FFMPEG_EXE") ?? string.Empty;
+        bool hasFfmpeg = !string.IsNullOrWhiteSpace(ffmpegExe) && File.Exists(ffmpegExe);
 
         var configuration = DetectBuildConfiguration();
         var tempDir = Path.Combine(Path.GetTempPath(), $"apollo_m35_corpus_{Guid.NewGuid():N}");

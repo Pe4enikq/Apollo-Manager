@@ -44,18 +44,18 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
     public DatabaseFormat Format => DatabaseFormat.OmgV1;
 
     /// <inheritdoc />
-    public Task<OmgDatabaseSnapshot> ReadDatabaseAsync(
+    public async Task<OmgDatabaseSnapshot> ReadDatabaseAsync(
         ConnectedDeviceIdentity device,
         CancellationToken ct = default) =>
-        ReadDatabaseCoreAsync(device, probeOmaHeaders: true, ct);
+        (await ReadDatabaseWithStubsCoreAsync(device, probeOmaHeaders: true, ct).ConfigureAwait(false)).Snapshot;
 
     /// <inheritdoc />
-    public Task<OmgDatabaseSnapshot> ReadDatabaseFastAsync(
+    public async Task<OmgDatabaseSnapshot> ReadDatabaseFastAsync(
         ConnectedDeviceIdentity device,
         CancellationToken ct = default) =>
-        ReadDatabaseCoreAsync(device, probeOmaHeaders: false, ct);
+        (await ReadDatabaseWithStubsCoreAsync(device, probeOmaHeaders: false, ct).ConfigureAwait(false)).Snapshot;
 
-    private async Task<OmgDatabaseSnapshot> ReadDatabaseCoreAsync(
+    private async Task<(OmgDatabaseSnapshot Snapshot, IReadOnlyList<AudioTrackDto> PreservedDummyStubs)> ReadDatabaseWithStubsCoreAsync(
         ConnectedDeviceIdentity device,
         bool probeOmaHeaders,
         CancellationToken ct)
@@ -65,13 +65,13 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
 
         if (!await transport.ExistsAsync(device, "OMGAUDIO/04CNTINF.DAT", ct).ConfigureAwait(false))
         {
-            return new OmgDatabaseSnapshot(Array.Empty<AudioTrackDto>(), Array.Empty<TrackGroupDto>(), 0);
+            return (new OmgDatabaseSnapshot(Array.Empty<AudioTrackDto>(), Array.Empty<TrackGroupDto>(), 0), Array.Empty<AudioTrackDto>());
         }
 
         byte[] cntinfBytes = await transport.ReadFileAsync(device, "OMGAUDIO/04CNTINF.DAT", ct).ConfigureAwait(false);
         if (cntinfBytes.Length < 0x30)
         {
-            return new OmgDatabaseSnapshot(Array.Empty<AudioTrackDto>(), Array.Empty<TrackGroupDto>(), 0);
+            return (new OmgDatabaseSnapshot(Array.Empty<AudioTrackDto>(), Array.Empty<TrackGroupDto>(), 0), Array.Empty<AudioTrackDto>());
         }
         byte[]? cidlstBytes = await transport.ExistsAsync(device, "OMGAUDIO/05CIDLST.DAT", ct).ConfigureAwait(false)
             ? await transport.ReadFileAsync(device, "OMGAUDIO/05CIDLST.DAT", ct).ConfigureAwait(false)
@@ -117,10 +117,28 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
 
         var activeTracks = new List<AudioTrackDto>(activeTrackIds.Count);
         var dummyStubTrackIds = new HashSet<int>();
+        var preservedDummyStubs = new List<AudioTrackDto>();
         foreach (var slot in allSlots)
         {
-            if (!slot.IsPopulated || !activeTrackIds.Contains(slot.Track.TrackId))
+            if (!slot.IsPopulated)
             {
+                continue;
+            }
+
+            if (!activeTrackIds.Contains(slot.Track.TrackId))
+            {
+                // Preserve unreferenced pre-minted 0x0001 dummy stubs (<= 2,144 B, DurationMs == 0) in 04CNTINF/05CIDLST
+                if (probeOmaHeaders &&
+                    slot.Track.EncryptionMode == OmaEncryptionMode.MagicGateLsi_0x0001 &&
+                    slot.Track.DurationMs == 0)
+                {
+                    string stubRelPath = $"OMGAUDIO/10F{slot.Track.TrackId / 256:X2}/1{slot.Track.TrackId:X7}.OMA";
+                    long stubLen = await transport.GetFileLengthAsync(device, stubRelPath, ct).ConfigureAwait(false);
+                    if (stubLen > 0 && stubLen <= 2144)
+                    {
+                        preservedDummyStubs.Add(slot.Track);
+                    }
+                }
                 continue;
             }
 
@@ -173,10 +191,12 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
 
                     if (track.EncryptionMode == OmaEncryptionMode.MagicGateLsi_0x0001)
                     {
-                        // Exclude 2,144-byte (2,048 B ea3 + 96 B EA3, 0 audio frames) dummy slot stubs from active tracks.
+                        // Exclude 2,144-byte (2,048 B ea3 + 96 B EA3, 0 audio frames) dummy slot stubs from active tracks,
+                        // while preserving their 04CNTINF/05CIDLST records across unrelated commits.
                         if (fileSize <= 2144 && track.DurationMs == 0 && frameCount == 0)
                         {
                             dummyStubTrackIds.Add(track.TrackId);
+                            preservedDummyStubs.Add(track);
                             continue;
                         }
 
@@ -254,7 +274,7 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
             ? (uint)activeGroups.Sum(g => (long)g.TotalDurationMs)
             : (uint)activeTracks.Sum(t => (long)t.DurationMs);
 
-        return new OmgDatabaseSnapshot(activeTracks, activeGroups, totalDurationMs);
+        return (new OmgDatabaseSnapshot(activeTracks, activeGroups, totalDurationMs), preservedDummyStubs);
     }
 
     /// <inheritdoc />
@@ -267,7 +287,7 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
         ArgumentNullException.ThrowIfNull(transaction);
 
         var transport = _transportResolver();
-        var existingSnapshot = await ReadDatabaseAsync(device, ct).ConfigureAwait(false);
+        var (existingSnapshot, existingDummyStubs) = await ReadDatabaseWithStubsCoreAsync(device, probeOmaHeaders: true, ct).ConfigureAwait(false);
 
         var mergedTracks = new Dictionary<int, AudioTrackDto>();
         foreach (var track in existingSnapshot.Tracks)
@@ -275,7 +295,8 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
             mergedTracks[track.TrackId] = track;
         }
 
-        foreach (int deletedId in transaction.DeletedTrackIds)
+        var deletedSet = new HashSet<int>(transaction.DeletedTrackIds);
+        foreach (int deletedId in deletedSet)
         {
             mergedTracks.Remove(deletedId);
         }
@@ -286,6 +307,10 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
         }
 
         var trackList = mergedTracks.Values.OrderBy(t => t.TrackId).ToList();
+        var preservedStubs = existingDummyStubs
+            .Where(s => !deletedSet.Contains(s.TrackId) && !mergedTracks.ContainsKey(s.TrackId))
+            .ToList();
+
         var mergedGroups = MergeGroups(
             existingSnapshot.Groups,
             transaction.UpdatedGroups,
@@ -294,7 +319,9 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
             transaction.RenamedGroups,
             transaction.OrderedGroupNames);
 
-        int maxTrackId = trackList.Count > 0 ? trackList.Max(t => t.TrackId) : 0;
+        int maxTrackId = Math.Max(
+            trackList.Count > 0 ? trackList.Max(t => t.TrackId) : 0,
+            preservedStubs.Count > 0 ? preservedStubs.Max(s => s.TrackId) : 0);
         await WriteAllTablesAsync(
             device,
             transport,
@@ -303,7 +330,8 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
             mergedGroups,
             maxTrackId,
             transaction.PreserveExistingMaclist0,
-            ct).ConfigureAwait(false);
+            ct,
+            preservedStubs).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -408,7 +436,8 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
         IReadOnlyList<TrackGroupDto> activeGroups,
         int maxTrackId,
         bool preserveExistingMaclist0,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<AudioTrackDto>? preservedDummyStubs = null)
     {
         uint totalDurationMs = (uint)activeTracks.Sum(t => (long)t.DurationMs);
         var schema = await OmgDatabaseSchemaIntrospector.IntrospectAsync(device, transport, ct).ConfigureAwait(false);
@@ -422,8 +451,11 @@ public sealed class OmgV1DatabaseEngine : IDatabaseEngine
         var (tree03Bytes, ginf03Bytes) = BuildTagTreeAndGinf(activeTracks, t => t.Album, "Album");
         var (tree04Bytes, ginf04Bytes) = BuildTagTreeAndGinf(activeTracks, t => t.Genre, string.Empty);
 
-        byte[] cntinfBytes = Build04Cntinf(activeTracks, maxTrackId);
-        byte[] cidlstBytes = Build05Cidlst(activeTracks, maxTrackId);
+        IReadOnlyList<AudioTrackDto> cntAndCidTracks = preservedDummyStubs is { Count: > 0 }
+            ? activeTracks.Concat(preservedDummyStubs).ToList()
+            : activeTracks;
+        byte[] cntinfBytes = Build04Cntinf(cntAndCidTracks, maxTrackId);
+        byte[] cidlstBytes = Build05Cidlst(cntAndCidTracks, maxTrackId);
 
         var staged = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
         {

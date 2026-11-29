@@ -252,14 +252,16 @@ public sealed class AudioPlaybackService : IDisposable
                 }
 
                 _isDecodingOma = false;
+                WaveFileReader? wavReader = null;
                 try
                 {
-                    var wavReader = new WaveFileReader(wavStream);
+                    wavReader = new WaveFileReader(wavStream);
                     var channel = new SampleChannel(wavReader, true)
                     {
                         Volume = EffectiveVolume
                     };
                     var session = new PlaybackSession(wavReader, channel, wavStream, _isPlaying);
+                    wavReader = null; // owned by session now
                     _session = session;
                     if (_isPlaying)
                     {
@@ -268,6 +270,8 @@ public sealed class AudioPlaybackService : IDisposable
                 }
                 catch
                 {
+                    try { wavReader?.Dispose(); } catch { }
+                    try { wavStream.Dispose(); } catch { }
                     StopAudioEngine();
                     _isPlaying = false;
                     _tickTimer.Stop();
@@ -281,6 +285,17 @@ public sealed class AudioPlaybackService : IDisposable
         }
         catch
         {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (_currentTrack?.Id == track.Id && !ct.IsCancellationRequested)
+                {
+                    _isDecodingOma = false;
+                    _isPlaying = false;
+                    _tickTimer.Stop();
+                    StateChanged?.Invoke();
+                    UpdateSmtcState();
+                }
+            });
         }
     }
 
@@ -369,56 +384,65 @@ public sealed class AudioPlaybackService : IDisposable
         if (ext.Equals(".aiff", StringComparison.OrdinalIgnoreCase) ||
             ext.Equals(".aif", StringComparison.OrdinalIgnoreCase))
         {
+            AiffFileReader? aiffReader = null;
             try
             {
-                var aiffReader = new AiffFileReader(sourcePath);
+                aiffReader = new AiffFileReader(sourcePath);
                 var channel = new SampleChannel(aiffReader, true)
                 {
                     Volume = EffectiveVolume
                 };
                 var session = new PlaybackSession(aiffReader, channel, ownedStream: null, desiredPlaying: true);
+                aiffReader = null;
                 _session = session;
                 session.Play();
                 return true;
             }
             catch
             {
+                try { aiffReader?.Dispose(); } catch { }
                 StopAudioEngine();
             }
         }
 
+        AudioFileReader? reader = null;
         try
         {
-            var reader = new AudioFileReader(sourcePath)
+            reader = new AudioFileReader(sourcePath)
             {
                 Volume = EffectiveVolume
             };
             var session = new PlaybackSession(reader, sampleChannel: null, ownedStream: null, desiredPlaying: true);
+            reader = null;
             _session = session;
             session.Play();
             return true;
         }
         catch
         {
+            try { reader?.Dispose(); } catch { }
             StopAudioEngine();
         }
 
         if (FlacWaveStream.LooksLikeFlacFile(sourcePath))
         {
+            FlacWaveStream? flacReader = null;
             try
             {
-                var flacReader = new FlacWaveStream(sourcePath);
+                flacReader = new FlacWaveStream(sourcePath);
                 var channel = new SampleChannel(flacReader, true)
                 {
                     Volume = EffectiveVolume
                 };
                 var session = new PlaybackSession(flacReader, channel, ownedStream: null, desiredPlaying: true);
+                flacReader = null;
                 _session = session;
                 session.Play();
                 return true;
             }
             catch
             {
+                try { flacReader?.Dispose(); } catch { }
                 StopAudioEngine();
             }
         }

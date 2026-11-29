@@ -306,9 +306,9 @@ public sealed class V020BetaCodingTicketsTests
         var orch = await CreateLoadedOrchestratorAsync("L2.Crypto.OpenMG", "L2.Codec.Pipeline");
         try
         {
-            // COD-37: ATRAC3 / ATRAC1 specs remain gated out of user-facing v0.1.1b CustomCodecSpecs while backend retains encoder coverage
-            Assert.DoesNotContain(FileManagerStateLogic.CustomCodecSpecs, c => c.Codec == AudioCodecId.Atrac3);
-            Assert.DoesNotContain(FileManagerStateLogic.CustomCodecSpecs, c => c.Codec == AudioCodecId.Atrac1);
+            // COD-26 + COD-39: ATRAC3 specs are enabled for Walkman transfer; ATRAC1 is filtered out for non-MiniDisc targets
+            Assert.Contains(FileManagerStateLogic.CustomCodecSpecs, c => c.Codec == AudioCodecId.Atrac3);
+            Assert.DoesNotContain(FileManagerStateLogic.GetSupportedCustomCodecSpecs(null), c => c.Codec == AudioCodecId.Atrac1);
             Assert.Equal(".aea", ConverterStateLogic.GetOutputExtension(TargetCodec.Atrac1));
 
             string wavPath = WriteTestSineWav(Path.Combine(dir, "sine.wav"), 0.5);
@@ -342,15 +342,15 @@ public sealed class V020BetaCodingTicketsTests
     [Fact]
     public async Task Cod28_ExtendedAudioExtensionsAndAiffTranscode_WorkAndExcludeForbiddenFormats()
     {
-        foreach (string verified in new[] { ".mp3", ".flac", ".wav", ".ogg", ".opus", ".oma", ".aa3", ".omg" })
+        foreach (string verified in new[] { ".mp3", ".flac", ".wav", ".m4a", ".aac", ".alac", ".wma", ".aiff", ".aif", ".ogg", ".opus", ".wv", ".ape", ".oma", ".aa3", ".omg", ".at3", ".at9", ".aea" })
         {
             Assert.Contains(verified, WalkmanBackendService.SupportedAudioExtensions);
         }
 
-        // COD-37: Unverified COD-28 extended formats & forbidden formats are gated out of v0.1.1b SupportedAudioExtensions
-        foreach (string gatedOrExcluded in new[] { ".m4a", ".aac", ".alac", ".wma", ".aiff", ".aif", ".wv", ".ape", ".at3", ".at9", ".aea", ".mpc", ".tta", ".dsf", ".dff" })
+        // Explicitly excluded unsupported formats remain blocked
+        foreach (string excluded in new[] { ".mpc", ".tta", ".dsf", ".dff" })
         {
-            Assert.DoesNotContain(gatedOrExcluded, WalkmanBackendService.SupportedAudioExtensions);
+            Assert.DoesNotContain(excluded, WalkmanBackendService.SupportedAudioExtensions);
         }
 
         string dir = Path.Combine(Path.GetTempPath(), $"apollo_cod28_{Guid.NewGuid():N}");
@@ -480,7 +480,26 @@ public sealed class V020BetaCodingTicketsTests
 
         string packagerScript = await File.ReadAllTextAsync(Path.Combine(codebaseRoot, "build", "package-win-x64.ps1"));
         Assert.Contains("Walkman.OpenMgIcvWorker.csproj", packagerScript, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("IncludeIcvWorker", packagerScript, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("SkipIcvWorker", packagerScript, StringComparison.OrdinalIgnoreCase);
+
+        if (OperatingSystem.IsWindows())
+        {
+            string config = AppContext.BaseDirectory.Contains($"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                ? "Release"
+                : "Debug";
+            string stagedWorker = Path.Combine(
+                codebaseRoot,
+                "src",
+                "L3.Presentation",
+                "Walkman.L3.AppShell",
+                "bin",
+                config,
+                "net8.0",
+                "tools",
+                "openmg-icv-worker",
+                "Walkman.OpenMgIcvWorker.exe");
+            Assert.True(File.Exists(stagedWorker), $"Expected staged 32-bit worker at '{stagedWorker}'.");
+        }
 
         var orch = await CreateLoadedOrchestratorAsync("L2.Crypto.OpenMG");
         try

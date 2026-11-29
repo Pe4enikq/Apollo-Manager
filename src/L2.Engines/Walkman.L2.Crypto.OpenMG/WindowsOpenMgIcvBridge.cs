@@ -138,14 +138,38 @@ public sealed class WindowsOpenMgIcvBridge : IOpenMgIcvBridge
             return new IcvCommitResult(false, null, null, null, $"Failed to launch '{workerExe}'.");
         }
 
-        await proc.StandardInput.WriteAsync(JsonSerializer.Serialize(payload)).ConfigureAwait(false);
-        proc.StandardInput.Close();
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(90));
+        CancellationToken effectiveCt = timeoutCts.Token;
 
-        string stdout = await proc.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false);
-        string stderr = await proc.StandardError.ReadToEndAsync(ct).ConfigureAwait(false);
-        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(effectiveCt);
+            Task<string> stderrTask = proc.StandardError.ReadToEndAsync(effectiveCt);
 
-        return ParseWorkerExitResult(proc.ExitCode, stdout, stderr);
+            await proc.StandardInput.WriteAsync(JsonSerializer.Serialize(payload).AsMemory(), effectiveCt).ConfigureAwait(false);
+            proc.StandardInput.Close();
+
+            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+            await proc.WaitForExitAsync(effectiveCt).ConfigureAwait(false);
+
+            return ParseWorkerExitResult(proc.ExitCode, await stdoutTask.ConfigureAwait(false), await stderrTask.ConfigureAwait(false));
+        }
+        finally
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(3000);
+                }
+            }
+            catch
+            {
+                // Best-effort worker process cleanup on timeout/cancellation/error.
+            }
+        }
     }
 
     internal static IcvCommitResult ParseWorkerExitResult(int exitCode, string stdout, string stderr)

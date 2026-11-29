@@ -443,11 +443,8 @@
                   <TextBlock Text="OPENMG 0x0001 ATRAC3+ SLOTS" FontSize="11" FontWeight="SemiBold" LetterSpacing="1" Foreground="{DynamicResource AeroMutedBrush}" />
                   <TextBlock Text="Allocate Hardware-Signed Slots" FontSize="15.5" FontWeight="Bold" />
                 </StackPanel>
-                <Border Grid.Column="1" Classes="wip-badge" VerticalAlignment="Center">
-                  <StackPanel Orientation="Horizontal" Spacing="4">
-                    <ctrl:StrokeIcon Data="{x:Static ctrl:AeroIcons.Lock}" Width="9" Height="9" Foreground="{DynamicResource AeroDangerInkBrush}" />
-                    <TextBlock Text="COMING SOON · WIP (v0.2.0b)" Classes="wip-badge-text" />
-                  </StackPanel>
+                <Border Grid.Column="1" Classes="glass-clear-box" CornerRadius="10" Padding="8,4" VerticalAlignment="Center">
+                  <TextBlock Text="OPENMG COM" FontSize="10" FontWeight="Bold" LetterSpacing="0.8" Foreground="{DynamicResource AeroSkyInkBrush}" />
                 </Border>
               </Grid>
 
@@ -456,7 +453,7 @@
                          Foreground="{DynamicResource AeroMutedBrush}"
                          TextWrapping="Wrap" />
 
-              <Border Classes="metal-well" Padding="12,10" IsEnabled="False" Opacity="0.72">
+              <Border Classes="metal-well" Padding="12,10" IsEnabled="{Binding CanAllocateAtrac3PlusSlots}">
                 <Grid ColumnDefinitions="Auto,10,*,Auto">
                   <TextBlock Grid.Column="0" Text="Slots:" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
                   <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
@@ -503,12 +500,12 @@
               </Border>
 
               <Button Classes="metal-button"
-                      IsEnabled="False"
-                      Opacity="0.65"
+                      Command="{Binding AllocateAtrac3PlusSlotsCommand}"
+                      IsEnabled="{Binding CanAllocateAtrac3PlusSlots}"
                       Height="38"
                       CornerRadius="16"
                       HorizontalAlignment="Stretch"
-                      ToolTip.Tip="COMING SOON · WIP (v0.2.0b) — Direct OpenMG slot minting is gated in v0.1.1b. Deleting an existing 0x0001 track recycles its pre-signed slot automatically.">
+                      ToolTip.Tip="Pre-allocate hardware-signed 0x0001 MagicGate ATRAC3+ slots using the local Sony OpenMG COM runtime (no Sony binaries bundled).">
                 <TextBlock Text="Allocate ATRAC3+ Slots" FontSize="13" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
               </Button>
             </StackPanel>

@@ -245,17 +245,17 @@
               </Grid>
 
               <Grid Grid.Row="2" RowDefinitions="*,5,*">
-                <Grid Grid.Row="0" ColumnDefinitions="*,5,*">
+                <Grid Grid.Row="0" ColumnDefinitions="*,4,*,4,*,4,*">
                   <Button Grid.Column="0" Classes="metal-button" Classes.under-glow-green="{Binding ConvAtracGreen}" Classes.under-glow-blue="{Binding ConvAtracBlue}" IsEnabled="{Binding !IsConvCodecLocked}" Opacity="{Binding ConvAtracOpacity}" Command="{Binding SetConverterCodecCommand}" CommandParameter="{x:Static core:TargetCodec.Atrac3Plus}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Padding="2,0">
                     <TextBlock Text="ATRAC3+" FontSize="11" FontWeight="SemiBold" />
                   </Button>
-                  <Button IsVisible="False" Classes="metal-button" Command="{Binding SetConverterCodecCommand}" CommandParameter="{x:Static core:TargetCodec.Atrac3}">
+                  <Button Grid.Column="2" Classes="metal-button" Classes.under-glow-green="{Binding ConvAtrac3Green}" Classes.under-glow-blue="{Binding ConvAtrac3Blue}" IsEnabled="{Binding !IsConvCodecLocked}" Opacity="{Binding ConvAtrac3Opacity}" Command="{Binding SetConverterCodecCommand}" CommandParameter="{x:Static core:TargetCodec.Atrac3}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Padding="2,0" ToolTip.Tip="Legacy ATRAC3 LP2 / 105k / LP4 (.oma via atracdenc)">
                     <TextBlock Text="ATRAC3" FontSize="11" FontWeight="SemiBold" />
                   </Button>
-                  <Button IsVisible="False" Classes="metal-button" Command="{Binding SetConverterCodecCommand}" CommandParameter="{x:Static core:TargetCodec.Atrac1}">
+                  <Button Grid.Column="4" Classes="metal-button" Classes.under-glow-green="{Binding ConvAtrac1Green}" Classes.under-glow-blue="{Binding ConvAtrac1Blue}" IsEnabled="{Binding !IsConvCodecLocked}" Opacity="{Binding ConvAtrac1Opacity}" Command="{Binding SetConverterCodecCommand}" CommandParameter="{x:Static core:TargetCodec.Atrac1}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Padding="2,0" ToolTip.Tip="Legacy MiniDisc / NetMD SP 292 kbps (.aea via atracdenc — offline / MiniDisc only)">
                     <TextBlock Text="ATRAC1" FontSize="11" FontWeight="SemiBold" />
                   </Button>
-                  <Button Grid.Column="2" Classes="metal-button" Classes.under-glow-green="{Binding ConvMp3Green}" Classes.under-glow-blue="{Binding ConvMp3Blue}" IsEnabled="{Binding !IsConvCodecLocked}" Opacity="{Binding ConvMp3Opacity}" Command="{Binding SetConverterCodecCommand}" CommandParameter="{x:Static core:TargetCodec.Mp3}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Padding="2,0">
+                  <Button Grid.Column="6" Classes="metal-button" Classes.under-glow-green="{Binding ConvMp3Green}" Classes.under-glow-blue="{Binding ConvMp3Blue}" IsEnabled="{Binding !IsConvCodecLocked}" Opacity="{Binding ConvMp3Opacity}" Command="{Binding SetConverterCodecCommand}" CommandParameter="{x:Static core:TargetCodec.Mp3}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Padding="2,0">
                     <TextBlock Text="MP3" FontSize="11" FontWeight="SemiBold" />
                   </Button>
                 </Grid>

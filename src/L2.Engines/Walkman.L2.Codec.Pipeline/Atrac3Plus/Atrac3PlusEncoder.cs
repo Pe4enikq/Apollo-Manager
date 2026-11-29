@@ -24,24 +24,43 @@ internal static class Atrac3PlusEncoder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(wav44k16StereoPath);
         using var reader = new WaveFileReader(wav44k16StereoPath);
-        if (reader.WaveFormat.SampleRate != SampleRateHz ||
-            reader.WaveFormat.Channels != 2 ||
-            reader.WaveFormat.BitsPerSample != 16)
+        return EncodeWaveProvider16(reader, targetBitrateKbps, ct);
+    }
+
+    /// <summary>
+    /// Streams 44.1 kHz / 16-bit / 2-ch PCM directly from an <see cref="IWaveProvider"/> into
+    /// ATRAC3plus frames in memory without writing an intermediate WAV file to disk (COD-41 Phase 2).
+    /// Bit-for-bit identical output to <see cref="EncodeWavFile"/>.
+    /// </summary>
+    public static Atrac3PlusEncodeOutput EncodeWaveProvider16(
+        IWaveProvider pcm16Stereo44k,
+        int targetBitrateKbps,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(pcm16Stereo44k);
+        using var priorityScope = EncodingPriorityScope.EnterBelowNormal();
+        if (pcm16Stereo44k.WaveFormat.SampleRate != SampleRateHz ||
+            pcm16Stereo44k.WaveFormat.Channels != 2 ||
+            pcm16Stereo44k.WaveFormat.BitsPerSample != 16)
         {
             throw new InvalidDataException(
-                $"ATRAC3plus encoder requires 44100 Hz / 16-bit / 2-ch PCM WAV (got {reader.WaveFormat}).");
+                $"ATRAC3plus encoder requires 44100 Hz / 16-bit / 2-ch PCM (got {pcm16Stereo44k.WaveFormat}).");
         }
 
         var preset = Atrac3PlusTables.ResolvePreset(targetBitrateKbps);
-        int inputPairs = (int)(reader.Length / 4);
-        if (inputPairs <= 0)
+        int estimatedCapacity = 262144;
+        if (pcm16Stereo44k is WaveStream ws && ws.Length > 0)
         {
-            throw new InvalidDataException("ATRAC3plus encoder requires non-empty 44100 Hz / 16-bit / 2-ch PCM WAV.");
+            long estPairs = ws.Length / 4;
+            long estFrames = ((estPairs + FrameSamplePairs - 1) / FrameSamplePairs) + 1;
+            long estBytes = estFrames * preset.FrameBytes;
+            if (estBytes > 0 && estBytes <= int.MaxValue / 2)
+            {
+                estimatedCapacity = (int)estBytes;
+            }
         }
 
-        uint durationMs = (uint)Math.Round(inputPairs * 1000.0 / SampleRateHz, MidpointRounding.AwayFromZero);
-        int totalFrames = ((inputPairs + FrameSamplePairs - 1) / FrameSamplePairs) + 1;
-        byte[] encodedFrames = new byte[totalFrames * preset.FrameBytes];
+        using var outputStream = new MemoryStream(estimatedCapacity);
 
         var dspL = new Atrac3PlusChannelDsp();
         var dspR = new Atrac3PlusChannelDsp();
@@ -59,20 +78,33 @@ internal static class Atrac3PlusEncoder
 
         const double normScale = 1.0 / 32768.0;
         byte[] framePcmBytes = new byte[FrameSamplePairs * 4];
+        long totalInputPairs = 0;
+        int frameCount = 0;
 
-        for (int f = 0; f < totalFrames; f++)
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
 
             int bytesRead = 0;
             while (bytesRead < framePcmBytes.Length)
             {
-                int n = reader.Read(framePcmBytes, bytesRead, framePcmBytes.Length - bytesRead);
+                int n = pcm16Stereo44k.Read(framePcmBytes, bytesRead, framePcmBytes.Length - bytesRead);
                 if (n <= 0) break;
                 bytesRead += n;
             }
 
+            if (bytesRead == 0)
+            {
+                break;
+            }
+
             int pairsRead = bytesRead / 4;
+            if (pairsRead == 0)
+            {
+                break;
+            }
+
+            totalInputPairs += pairsRead;
             for (int i = 0; i < FrameSamplePairs; i++)
             {
                 if (i < pairsRead)
@@ -89,17 +121,41 @@ internal static class Atrac3PlusEncoder
                 }
             }
 
-            dspL.AnalyzeFrame(bufL, specL, wndL, gainNumPoints, gainLevCode, gainLocCode, ch: 0);
-            dspR.AnalyzeFrame(bufR, specR, wndR, gainNumPoints, gainLevCode, gainLocCode, ch: 1);
+            dspL.AnalyzeFrame(bufL, specL, wndL, gainNumPoints, gainLevCode, gainLocCode, ch: 0, bitrateKbps: preset.BitrateKbps);
+            dspR.AnalyzeFrame(bufR, specR, wndR, gainNumPoints, gainLevCode, gainLocCode, ch: 1, bitrateKbps: preset.BitrateKbps);
 
             var plan = quantizer.AllocateAndQuantize(preset, specL, specR, wndL, wndR, gainNumPoints, gainLevCode, gainLocCode);
             byte[] packet = Atrac3PlusBitstreamWriter.EncodeStereoFrame(plan, preset.FrameBytes);
-            packet.CopyTo(encodedFrames.AsSpan(f * preset.FrameBytes, preset.FrameBytes));
+            outputStream.Write(packet, 0, preset.FrameBytes);
+            frameCount++;
+
+            if (bytesRead < framePcmBytes.Length)
+            {
+                break;
+            }
         }
 
+        if (totalInputPairs <= 0)
+        {
+            throw new InvalidDataException("ATRAC3plus encoder requires non-empty 44100 Hz / 16-bit / 2-ch PCM WAV.");
+        }
+
+        // Include +1 overlap flush frame so MDCT right-half tail resolves cleanly (matches EncodeWavFile/EncodePcm16Stereo).
+        ct.ThrowIfCancellationRequested();
+        Array.Clear(bufL);
+        Array.Clear(bufR);
+        dspL.AnalyzeFrame(bufL, specL, wndL, gainNumPoints, gainLevCode, gainLocCode, ch: 0, bitrateKbps: preset.BitrateKbps);
+        dspR.AnalyzeFrame(bufR, specR, wndR, gainNumPoints, gainLevCode, gainLocCode, ch: 1, bitrateKbps: preset.BitrateKbps);
+        var flushPlan = quantizer.AllocateAndQuantize(preset, specL, specR, wndL, wndR, gainNumPoints, gainLevCode, gainLocCode);
+        byte[] flushPacket = Atrac3PlusBitstreamWriter.EncodeStereoFrame(flushPlan, preset.FrameBytes);
+        outputStream.Write(flushPacket, 0, preset.FrameBytes);
+        frameCount++;
+
+        uint durationMs = (uint)Math.Round(totalInputPairs * 1000.0 / SampleRateHz, MidpointRounding.AwayFromZero);
+
         return new Atrac3PlusEncodeOutput(
-            RawFrames: encodedFrames,
-            FrameCount: (uint)totalFrames,
+            RawFrames: outputStream.ToArray(),
+            FrameCount: (uint)frameCount,
             CodecParams24: preset.CodecParams24,
             DurationMs: durationMs,
             BitrateKbps: preset.BitrateKbps);
@@ -110,6 +166,7 @@ internal static class Atrac3PlusEncoder
         int targetBitrateKbps,
         CancellationToken ct = default)
     {
+        using var priorityScope = EncodingPriorityScope.EnterBelowNormal();
         if (interleavedPcm16.Length == 0 || (interleavedPcm16.Length & 1) != 0)
         {
             throw new ArgumentException("Interleaved stereo PCM buffer must have positive even length.", nameof(interleavedPcm16));
@@ -159,8 +216,8 @@ internal static class Atrac3PlusEncoder
                 }
             }
 
-            dspL.AnalyzeFrame(bufL, specL, wndL, gainNumPoints, gainLevCode, gainLocCode, ch: 0);
-            dspR.AnalyzeFrame(bufR, specR, wndR, gainNumPoints, gainLevCode, gainLocCode, ch: 1);
+            dspL.AnalyzeFrame(bufL, specL, wndL, gainNumPoints, gainLevCode, gainLocCode, ch: 0, bitrateKbps: preset.BitrateKbps);
+            dspR.AnalyzeFrame(bufR, specR, wndR, gainNumPoints, gainLevCode, gainLocCode, ch: 1, bitrateKbps: preset.BitrateKbps);
 
             var plan = quantizer.AllocateAndQuantize(preset, specL, specR, wndL, wndR, gainNumPoints, gainLevCode, gainLocCode);
             byte[] packet = Atrac3PlusBitstreamWriter.EncodeStereoFrame(plan, preset.FrameBytes);

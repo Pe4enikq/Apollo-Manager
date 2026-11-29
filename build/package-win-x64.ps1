@@ -1,5 +1,5 @@
 ﻿# ==============================================================================
-# Apollo Manager — Self-Contained Windows x64 Release Packager (0.1.1b)
+# Apollo Manager — Self-Contained Windows x64 Release Packager (0.2.0b)
 # ==============================================================================
 # Publishes Apollo Manager.exe (--self-contained true -r win-x64) WITHOUT single-file
 # bundling so collectible AssemblyLoadContext plugins and LGPL native libraries stay
@@ -12,11 +12,11 @@
 # ==============================================================================
 [CmdletBinding()]
 param(
-    [string]$Version = "0.1.1b",
+    [string]$Version = "0.2.0b",
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [switch]$SkipInstaller,
-    [switch]$IncludeIcvWorker
+    [switch]$SkipIcvWorker
 )
 
 $ErrorActionPreference = "Stop"
@@ -117,10 +117,10 @@ Copy-Item -Path (Join-Path $ToolsSrc "LICENSE_BOUNDARY.md") -Destination (Join-P
 Copy-Item -Path (Join-Path $ToolsSrc "atracdenc") -Destination (Join-Path $ToolsStage "atracdenc") -Recurse -Force
 Copy-Item -Path (Join-Path $ToolsSrc "vgmstream") -Destination (Join-Path $ToolsStage "vgmstream") -Recurse -Force
 
-# 6b. Publish optional 32-bit (win-x86) OpenMG ICV COM bridge worker only when -IncludeIcvWorker is requested (gated for v0.2.0b)
+# 6b. Publish 32-bit (win-x86) OpenMG ICV COM bridge worker (zero Sony DLLs bundled)
 $IcvWorkerProj = Join-Path $CodebaseRoot "src\Tools\Walkman.OpenMgIcvWorker\Walkman.OpenMgIcvWorker.csproj"
 $IcvWorkerStage = Join-Path $ToolsStage "openmg-icv-worker"
-if ($IncludeIcvWorker -and (Test-Path $IcvWorkerProj)) {
+if (-not $SkipIcvWorker -and (Test-Path $IcvWorkerProj)) {
     Write-Host "==> Publishing 32-bit OpenMG ICV worker: Walkman.OpenMgIcvWorker.exe (win-x86) ..." -ForegroundColor DarkCyan
     New-Item -ItemType Directory -Path $IcvWorkerStage -Force | Out-Null
     & dotnet publish $IcvWorkerProj `

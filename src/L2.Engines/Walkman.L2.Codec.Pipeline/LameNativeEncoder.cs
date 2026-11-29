@@ -29,6 +29,27 @@ internal static unsafe class LameNativeEncoder
         int bitrateKbps,
         CancellationToken ct)
     {
+        using var outFs = new FileStream(destMp3Path, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 65536);
+        EncodeWaveProviderToMp3Stream(pcm16Stereo44k, outFs, bitrateKbps, ct);
+    }
+
+    public static byte[] EncodeWaveProviderToMp3Bytes(
+        IWaveProvider pcm16Stereo44k,
+        int bitrateKbps,
+        CancellationToken ct)
+    {
+        using var outMs = new MemoryStream(capacity: 262144);
+        EncodeWaveProviderToMp3Stream(pcm16Stereo44k, outMs, bitrateKbps, ct);
+        return outMs.ToArray();
+    }
+
+    private static void EncodeWaveProviderToMp3Stream(
+        IWaveProvider pcm16Stereo44k,
+        Stream outStream,
+        int bitrateKbps,
+        CancellationToken ct)
+    {
+        using var priorityScope = EncodingPriorityScope.EnterBelowNormal();
         EnsureLoaded();
 
         RwLock.EnterReadLock();
@@ -61,8 +82,6 @@ internal static unsafe class LameNativeEncoder
             int maxOutBytes = (int)(1.25 * 16384) + 7200;
             byte[] mp3Buffer = new byte[maxOutBytes];
 
-            using var outFs = new FileStream(destMp3Path, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 65536);
-
             int bytesRead;
             while ((bytesRead = pcm16Stereo44k.Read(pcmBuffer, 0, pcmBuffer.Length)) > 0)
             {
@@ -87,7 +106,7 @@ internal static unsafe class LameNativeEncoder
 
                 if (encodedBytes > 0)
                 {
-                    outFs.Write(mp3Buffer, 0, encodedBytes);
+                    outStream.Write(mp3Buffer, 0, encodedBytes);
                 }
             }
 
@@ -99,7 +118,7 @@ internal static unsafe class LameNativeEncoder
 
             if (flushedBytes > 0)
             {
-                outFs.Write(mp3Buffer, 0, flushedBytes);
+                outStream.Write(mp3Buffer, 0, flushedBytes);
             }
 
             // Update Xing/Info LAME header frame at offset 0 if present.
@@ -110,13 +129,13 @@ internal static unsafe class LameNativeEncoder
                 tagSize = _getLameTagFrame(gfp, pTag, (nuint)tagFrame.Length);
             }
 
-            if (tagSize > 0 && tagSize <= (nuint)tagFrame.Length && outFs.Length >= (long)tagSize)
+            if (tagSize > 0 && tagSize <= (nuint)tagFrame.Length && outStream.Length >= (long)tagSize && outStream.CanSeek)
             {
-                outFs.Position = 0;
-                outFs.Write(tagFrame, 0, (int)tagSize);
+                outStream.Position = 0;
+                outStream.Write(tagFrame, 0, (int)tagSize);
             }
 
-            outFs.Flush();
+            outStream.Flush();
         }
             finally
             {

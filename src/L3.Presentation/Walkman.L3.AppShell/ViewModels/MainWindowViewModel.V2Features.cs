@@ -115,18 +115,54 @@ public sealed partial class MainWindowViewModel
     }
 
     public string OpenMgSlotAllocationWarningText =>
-        "Coming Soon · WIP (v0.2.0b): Direct new 0x0001 ATRAC3+ slot minting is gated in v0.1.1b. Existing pre-signed slots can still be recycled automatically by deleting tracks, or use MP3 (0xFFFE).";
+        "Pre-allocates hardware-signed 0x0001 ATRAC3+ slots using your host Sony OpenMG runtime. Avoid over-allocating hundreds of unused slots on large drives, as Walkman firmware scans the full table on boot.";
 
-    public bool CanAllocateAtrac3PlusSlots => false;
+    public bool CanAllocateAtrac3PlusSlots =>
+        ConnectedDevice is { IsLiveHardware: true, LiveIdentity: not null } && !IsAllocatingSlots && !IsTransferRunning;
 
     [RelayCommand]
     private async Task AllocateAtrac3PlusSlotsAsync()
     {
-        ShowToast(
-            "Coming Soon · WIP (v0.2.0b)",
-            "Direct 0x0001 slot minting is gated in v0.1.1b. Delete an existing ATRAC3+ track to recycle its slot, or use MP3 mode.",
-            ToastSeverity.Info);
-        await Task.CompletedTask;
+        if (ConnectedDevice is not { IsLiveHardware: true, LiveIdentity: { } identity })
+        {
+            ShowToast("Player Required", "Connect a live 0x0001 Walkman before allocating ATRAC3+ slots.", ToastSeverity.Warning);
+            return;
+        }
+
+        int count = Math.Clamp(AllocateSlotCount, 1, 512);
+        var cap = _backend.ProbeOpenMgIcvBridgeCapability();
+        if (cap is not { IsHostRuntimePresent: true })
+        {
+            _pendingSlotAllocationCount = count;
+            OpenMgRuntimePromptMessage = cap?.StatusMessage
+                ?? "Sony OpenMG Secure Module (hdwmcom.dll) is not installed on this PC. Apollo never bundles Sony DLLs.";
+            IsOpenMgRuntimePromptOpen = true;
+            return;
+        }
+
+        IsAllocatingSlots = true;
+        OnPropertyChanged(nameof(CanAllocateAtrac3PlusSlots));
+        try
+        {
+            var result = await _backend.AllocateMagicGateSlotsAsync(identity, count);
+            if (!result.Success)
+            {
+                ShowToast("Slot Allocation Failed", result.ErrorMessage ?? "Could not mint 0x0001 slots.", ToastSeverity.Error);
+                return;
+            }
+
+            await RescanUsbHardwareAsync();
+            ShowToast("ATRAC3+ Slots Allocated", $"Minted {result.MintedSlots?.Count ?? count} hardware-signed 0x0001 slot(s) on {ConnectedDevice.Model}.", ToastSeverity.Success);
+        }
+        catch (Exception ex)
+        {
+            ShowToast("Slot Allocation Error", ex.Message, ToastSeverity.Error);
+        }
+        finally
+        {
+            IsAllocatingSlots = false;
+            OnPropertyChanged(nameof(CanAllocateAtrac3PlusSlots));
+        }
     }
 
     [RelayCommand]
@@ -186,7 +222,7 @@ public sealed partial class MainWindowViewModel
     {
         try
         {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://archive.org/details/sony-sonicstage-4.3-ultimate")
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/Pe4enikq/Apollo-Manager#openmg-secure-module-for-atrac3plus-slots")
             {
                 UseShellExecute = true
             });
@@ -198,7 +234,7 @@ public sealed partial class MainWindowViewModel
 
         ShowToast(
             "OpenMG Secure Module Guide",
-            "Install Sony OpenMG Secure Module (included with SonicStage 4.3 Ultimate) so Apollo can mint new 0x0001 slots via Windows COM, or switch to MP3 Mode for zero-dependency transfers.",
+            "Install Sony OpenMG Secure Module from your own Sony software media so Apollo can mint new 0x0001 slots via Windows COM, or switch to MP3 Mode for zero-dependency transfers.",
             ToastSeverity.Info,
             durationSeconds: 8.0);
     }
@@ -946,9 +982,10 @@ public sealed partial class MainWindowViewModel
                 ConvertedOutputFolder = s.CustomConvertedFolder;
             }
 
-            // ATRAC3 / ATRAC1 are gated for v0.2.0b; coerce any previously saved v0.2.0b-dev preference cleanly to ATRAC3+.
             ConvTargetCodec = s.PreferredCodec switch
             {
+                "ATRAC3" => TargetCodec.Atrac3,
+                "ATRAC1 (SP)" or "ATRAC1" => TargetCodec.Atrac1,
                 "MP3" => TargetCodec.Mp3,
                 "AAL" or "AAC" => TargetCodec.Aal,
                 "FLAC" => TargetCodec.Flac,
@@ -959,8 +996,12 @@ public sealed partial class MainWindowViewModel
             ConvBitrate = s.PreferredBitrate switch
             {
                 "352k" => BitrateOption.K352,
+                "292k (SP)" or "292k" => BitrateOption.K292,
                 "192k" => BitrateOption.K192,
+                "132k (LP2)" or "132k" => BitrateOption.K132,
                 "128k" => BitrateOption.K128,
+                "105k" => BitrateOption.K105,
+                "66k (LP4)" or "66k" => BitrateOption.K66,
                 "Lossless" when ConverterStateLogic.IsLosslessCodec(ConvTargetCodec) => BitrateOption.Lossless,
                 _ => BitrateOption.K256
             };

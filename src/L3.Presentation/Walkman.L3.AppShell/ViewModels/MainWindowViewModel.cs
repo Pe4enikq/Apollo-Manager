@@ -61,6 +61,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly IDisposable? _progressSub;
     private DispatcherTimer? _demoTransferTimer;
     private CancellationTokenSource? _folderScanCts;
+    private CancellationTokenSource? _activeJobCts;
     [ObservableProperty] private bool _isScanningLibraryFolder;
 
     [ObservableProperty] private StartScreenPhase _startPhase = StartScreenPhase.IdleBlobs;
@@ -148,7 +149,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public BulkObservableCollection<AudioTrackItem> FilteredLibraryTracks { get; } = new();
     public ObservableCollection<WalkmanDeviceCardViewModel> DeviceCards { get; } = new();
     public ObservableCollection<FeatureCardItem> FlatFeatures { get; } = new();
-    public IReadOnlyList<CustomCodecSpec> CustomCodecChoices => FileManagerStateLogic.CustomCodecSpecs;
+    public IReadOnlyList<CustomCodecSpec> CustomCodecChoices => FileManagerStateLogic.GetSupportedCustomCodecSpecs(DestDeviceSummary ?? ConnectedDevice);
 
     public MainWindowViewModel(
         WalkmanBackendService backend,
@@ -189,7 +190,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _player.NextTrackRequested += () => StepTrack(1);
         _player.PreviousTrackRequested += () => PlayPreviousTrack();
         _player.OmaStreamResolver = (trk, ct) =>
-            _backend.DecodeOmaTrackForPlaybackAsync(trk, ConnectedDevice?.LiveIdentity?.HardwareDvIdKey, ct);
+        {
+            uint? key = null;
+            if (!string.IsNullOrWhiteSpace(trk.DeviceInstanceId))
+            {
+                key = _liveHardwareDevices
+                    .FirstOrDefault(d => string.Equals(d.LiveIdentity?.DeviceInstanceId, trk.DeviceInstanceId, StringComparison.OrdinalIgnoreCase))
+                    ?.LiveIdentity?.HardwareDvIdKey;
+            }
+            key ??= ConnectedDevice?.LiveIdentity?.HardwareDvIdKey;
+            return _backend.DecodeOmaTrackForPlaybackAsync(trk, key, ct);
+        };
         _progressSub = _backend.EventBus.Subscribe<TransferProgressEvent>(OnBackendTransferProgress);
 
         RebuildAllLocations();
@@ -276,7 +287,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         FmSafeEjectAfter,
         FmRememberChoice);
 
-    public string TransferCodecSubtitle => "Export tracks from PC library or folders to Player OMGAUDIO";
+    public string TransferCodecSubtitle => DestDeviceSummary is not null
+        ? "Export tracks from PC library or folders to Player OMGAUDIO"
+        : (SourceDeviceSummary is not null
+            ? "Export tracks from connected Walkman back to a local PC folder"
+            : "Transfer tracks between local PC folders and connected Walkman players");
     public string FmModeHint => FileManagerStateLogic.GetModeHint(FmUploadMode);
     public bool IsUploadQuality => FmUploadMode == UploadMode.Quality;
     public bool IsUploadFaster => FmUploadMode == UploadMode.Faster;
@@ -290,7 +305,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public string RememberChoiceLabel => FmRememberChoice ? "Choice Locked" : "Remember Choice";
     public int TransferSelectedCount => GetUnfilteredFileManagerSourceTracks().Count(t => t.IsSelected);
     public string TransferButtonLabel => IsTransferRunning ? "Transferring..." : $"Transfer ({TransferSelectedCount})";
-    public bool CanStartTransfer => TransferSelectedCount > 0 && !IsTransferRunning && SelectedSourceLocation?.Id != SelectedDestLocation?.Id;
+    public bool CanStartTransfer => TransferSelectedCount > 0 &&
+                                    !IsTransferRunning &&
+                                    SelectedSourceLocation is not null &&
+                                    SelectedDestLocation is not null &&
+                                    !string.Equals(SelectedSourceLocation.Id, SelectedDestLocation.Id, StringComparison.OrdinalIgnoreCase);
+    public WalkmanDeviceSummary? SourceDeviceSummary => _liveHardwareDevices
+        .Concat(IsDemoModeEnabled ? DemoModeOverlay.CreateDemoDevices() : [])
+        .FirstOrDefault(d => d.Id == SelectedSourceLocation?.Id);
+    public bool IsPlayerToPcExport => SourceDeviceSummary is not null && DestDeviceSummary is null && SelectedDestLocation is not null;
     public string FmSourceSearchQuery
     {
         get => FileManagerLeftSearch;
@@ -411,7 +434,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     public string OledScreenResLabel => OledAnimationMode == "custom" && LoadedNwmProject is not null
         ? $"{LoadedNwmProject.Width} × {LoadedNwmProject.Height} ({LoadedNwmProject.Magic})"
-        : ConnectedDevice?.ScreenResolution ?? "Multi-Generation Screen R&D (UI-01)";
+        : ConnectedDevice?.ScreenResolution ?? "Multi-Generation Screen Studio (Planned)";
     public string CustomUploadButtonLabel => "Upload to Player";
     public string CustomUploadSubtitle => ConnectedDevice is not null
         ? $"Screensavers, synchronized lyrics & metadata · target: {ConnectedDevice.Model}"
@@ -676,17 +699,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void SwapTransferEndpoints()
     {
-        if (SelectedSourceLocation is null ||
-            !string.Equals(SelectedSourceLocation.Kind, "device", StringComparison.OrdinalIgnoreCase) ||
-            !DestLocations.Any(d => string.Equals(d.Id, SelectedSourceLocation.Id, StringComparison.OrdinalIgnoreCase)))
+        if (SelectedSourceLocation is null || SelectedDestLocation is null)
         {
-            ShowToast("Player Required", "Import Destination only accepts Walkman players.", ToastSeverity.Warning);
+            return;
+        }
+
+        if (string.Equals(SelectedSourceLocation.Id, SelectedDestLocation.Id, StringComparison.OrdinalIgnoreCase))
+        {
             return;
         }
 
         var prevSource = SelectedSourceLocation;
-        SelectedSourceLocation = SelectedDestLocation;
-        SelectedDestLocation = prevSource;
+        var prevDest = SelectedDestLocation;
+        SelectedSourceLocation = prevDest;
+        SelectedDestLocation = DestLocations.FirstOrDefault(l => string.Equals(l.Id, prevSource.Id, StringComparison.OrdinalIgnoreCase))
+            ?? prevSource;
         RefreshFileManagerLists();
     }
 
@@ -718,15 +745,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task BrowseFmLocationAsync(string side)
     {
-        if (!string.Equals(side, "left", StringComparison.OrdinalIgnoreCase))
-        {
-            await MountFolderFixtureAsync();
-            return;
-        }
-
+        bool isLeft = string.Equals(side, "left", StringComparison.OrdinalIgnoreCase);
+        string dialogTitle = isLeft ? "Select Export Source Folder" : "Select Import Destination Folder";
         string? folder = PickFolderAsyncHandler is not null
-            ? await PickFolderAsyncHandler("Select Export Source Folder")
-            : @"D:\Audio\FLAC Vault";
+            ? await PickFolderAsyncHandler(dialogTitle)
+            : (isLeft ? DefaultMusicFolder : ConvertedOutputFolder);
 
         if (string.IsNullOrWhiteSpace(folder)) return;
 
@@ -740,13 +763,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             RebuildAllLocations();
         }
 
-        if (side == "left")
+        if (isLeft)
         {
             SelectedSourceLocation = existing;
         }
         else
         {
-            SelectedDestLocation = existing;
+            SelectedDestLocation = DestLocations.FirstOrDefault(l => l.Id == id) ?? existing;
         }
 
         FileManagerHint = $"Selected {folder}";
@@ -814,10 +837,37 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 })
                 .ToArray();
 
-            var result = await _backend.SyncTracksToLiveDeviceAsync(
-                destDevice.LiveIdentity,
-                requests,
-                orderedGroupNames: GetDeviceCollectionOrder(destDevice.Id));
+            using var syncCts = BeginActiveJobCts();
+            SyncBatchResult result;
+            bool syncCancelled = false;
+            try
+            {
+                result = await _backend.SyncTracksToLiveDeviceAsync(
+                    destDevice.LiveIdentity,
+                    requests,
+                    ct: syncCts.Token,
+                    orderedGroupNames: GetDeviceCollectionOrder(destDevice.Id));
+            }
+            catch (OperationCanceledException)
+            {
+                syncCancelled = true;
+                result = new SyncBatchResult(0, selected.Count, Array.Empty<AudioTrackDto>(), ["Transfer cancelled by user."]);
+            }
+            finally
+            {
+                EndActiveJobCts(syncCts);
+            }
+
+            if (syncCancelled)
+            {
+                await RescanUsbHardwareAsync();
+                NotifySelectionChanged();
+                NotifyDestSelectionChanged();
+                NotifyFmStorageProjection();
+                RebuildV3ListEntries();
+                ShowToast("Transfer Cancelled", "Transfer to Walkman was cancelled.", ToastSeverity.Warning);
+                return;
+            }
 
             ClearStagedSelectionsAfterTransfer(destDevice.Id, orderedSelected, result);
             if (result.FailedCount == 0)
@@ -854,10 +904,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 result.Errors.Any(e => e.Contains("0x0001", StringComparison.OrdinalIgnoreCase) || e.Contains("MACLIST0", StringComparison.OrdinalIgnoreCase)))
             {
                 var bridgeCap = _backend.ProbeOpenMgIcvBridgeCapability();
-                if (bridgeCap is { IsWorkerAvailable: true, IsHostRuntimePresent: false })
+                if (bridgeCap is not { IsHostRuntimePresent: true })
                 {
                     _pendingSlotAllocationCount = Math.Clamp(result.FailedCount, 1, 512);
-                    OpenMgRuntimePromptMessage = bridgeCap.StatusMessage;
+                    OpenMgRuntimePromptMessage = bridgeCap?.StatusMessage
+                        ?? "Free 0x0001 ATRAC3+ slots are exhausted and Sony OpenMG Secure Module (hdwmcom.dll) is not installed on this PC.";
                     IsOpenMgRuntimePromptOpen = true;
                 }
             }
@@ -874,6 +925,170 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 await SafeEjectAsync();
             }
 
+            return;
+        }
+
+        // COD-43: Real Player-to-PC (or PC-to-PC) export when destination is a local PC folder.
+        var destLoc = SelectedDestLocation;
+        if (destDevice is null &&
+            destLoc is not null &&
+            !string.IsNullOrWhiteSpace(destLoc.DirectoryPath) &&
+            hasRealFiles)
+        {
+            string destDir = destLoc.DirectoryPath;
+            string destLocId = destLoc.Id;
+            uint? sourceDeviceKey = SourceDeviceSummary?.LiveIdentity?.HardwareDvIdKey
+                ?? ResolveHardwareKeyForTrack(selected[0]);
+            bool preferMp3ForAtrac = FmUploadMode == UploadMode.Custom && FmCustomCodec.Codec == AudioCodecId.Mp3;
+            string exportCodecLabel = preferMp3ForAtrac ? "PC Export (MP3)" : "PC Export";
+
+            using var exportCts = BeginActiveJobCts();
+            CancellationToken exportCt = exportCts.Token;
+
+            PostUiUpdate(() =>
+            {
+                TransferJob = new ActiveTransferJob(
+                    "export",
+                    selected[0].Title,
+                    "Exporting to PC folder...",
+                    exportCodecLabel,
+                    0,
+                    selected.Count,
+                    3,
+                    selected.Count * 2,
+                    false);
+            });
+
+            int succeeded = 0;
+            int failed = 0;
+            int drmBlocked = 0;
+            bool cancelled = false;
+            string? firstError = null;
+            var exportedItems = new List<AudioTrackItem>(selected.Count);
+
+            try
+            {
+                await Task.Run(async () =>
+                {
+                    long lastUiPostMs = 0;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+
+                    for (int i = 0; i < selected.Count; i++)
+                    {
+                        exportCt.ThrowIfCancellationRequested();
+                        var trk = selected[i];
+                        int currentIdx = i;
+
+                        if (i == 0 || sw.ElapsedMilliseconds - lastUiPostMs >= 60)
+                        {
+                            lastUiPostMs = sw.ElapsedMilliseconds;
+                            int pct = Math.Clamp((int)Math.Round(((currentIdx + 0.25) / selected.Count) * 100), 4, 96);
+                            PostUiUpdate(() =>
+                            {
+                                TransferJob = new ActiveTransferJob(
+                                    "export",
+                                    trk.Title,
+                                    "Exporting to PC folder...",
+                                    exportCodecLabel,
+                                    currentIdx,
+                                    selected.Count,
+                                    pct,
+                                    Math.Max(1, (selected.Count - currentIdx) * 2),
+                                    false);
+                            });
+                        }
+
+                        uint? trackKey = ResolveHardwareKeyForTrack(trk) ?? sourceDeviceKey;
+                        var expRes = await _backend.ExportTrackToPcFolderAsync(
+                            trk,
+                            destDir,
+                            trackKey,
+                            preferMp3ForAtrac,
+                            exportCt).ConfigureAwait(false);
+
+                        if (expRes.Success)
+                        {
+                            succeeded++;
+                            exportedItems.Add(trk);
+                        }
+                        else
+                        {
+                            failed++;
+                            if (trk.ProtectedLock || (expRes.ErrorMessage?.Contains("DRM", StringComparison.OrdinalIgnoreCase) ?? false))
+                            {
+                                drmBlocked++;
+                            }
+                            firstError ??= expRes.ErrorMessage ?? $"Failed to export '{trk.Title}'.";
+                        }
+                    }
+                }, CancellationToken.None);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+            finally
+            {
+                EndActiveJobCts(exportCts);
+            }
+
+            foreach (var trk in exportedItems)
+            {
+                trk.IsSelected = false;
+            }
+
+            if (succeeded > 0 && Directory.Exists(destDir))
+            {
+                LoadRealTracksFromFolder(destDir, destLocId);
+            }
+
+            NotifySelectionChanged();
+            RefreshAllLists();
+
+            if (cancelled)
+            {
+                PostUiUpdate(() =>
+                {
+                    TransferJob = new ActiveTransferJob(
+                        "export",
+                        $"{succeeded}/{selected.Count} exported before cancel",
+                        "Export cancelled",
+                        exportCodecLabel,
+                        succeeded,
+                        selected.Count,
+                        Math.Clamp((int)Math.Round((double)succeeded / selected.Count * 100), 0, 100),
+                        0,
+                        IsCompleted: true);
+                });
+                ShowToast("Export Cancelled", $"Exported {succeeded}/{selected.Count} track(s) before cancellation.", ToastSeverity.Warning);
+                return;
+            }
+
+            string dockMsg = failed == 0
+                ? $"Exported to {destLoc.Label}"
+                : SanitizeTransferErrorForDock(firstError);
+
+            PostUiUpdate(() =>
+            {
+                TransferJob = new ActiveTransferJob(
+                    "export",
+                    failed == 0 ? $"{succeeded} file(s) exported" : $"{succeeded} ok, {failed} failed",
+                    dockMsg,
+                    exportCodecLabel,
+                    succeeded,
+                    selected.Count,
+                    100,
+                    0,
+                    IsCompleted: failed == 0,
+                    IsError: failed > 0,
+                    ErrorText: failed > 0 ? firstError : null);
+            });
+
+            string toastTitle = failed == 0 ? "Export Complete" : (drmBlocked > 0 && succeeded == 0 ? "DRM Protected" : "Export Partial");
+            string toastBody = failed == 0
+                ? $"Exported {succeeded} track(s) to {destDir}."
+                : $"Exported {succeeded}/{selected.Count} track(s). {dockMsg}";
+            ShowToast(toastTitle, toastBody, failed == 0 ? ToastSeverity.Success : ToastSeverity.Warning);
             return;
         }
 
@@ -919,12 +1134,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private void SetConverterCodec(TargetCodec codec)
     {
         if (IsConvCodecLocked) return;
-        // ATRAC3 / ATRAC1 target encoding is gated for v0.2.0b; keep v0.1.1b users on verified ATRAC3+.
-        if (codec is TargetCodec.Atrac3 or TargetCodec.Atrac1)
-        {
-            codec = TargetCodec.Atrac3Plus;
-        }
-
         ConvTargetCodec = codec;
         if (ConverterStateLogic.IsLosslessCodec(codec))
         {
@@ -1028,38 +1237,172 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         if (allHaveDiskSource && ConvTargetCodec is TargetCodec.Atrac3Plus or TargetCodec.Atrac3 or TargetCodec.Atrac1 or TargetCodec.Mp3 or TargetCodec.Wav or TargetCodec.Flac)
         {
-            int done = 0;
-            foreach (var trk in selected)
+            var targetCodec = ConvTargetCodec;
+            int targetBitrateKbps = ConverterStateLogic.GetBitrateKbps(ConvBitrate);
+            bool normalizeVol = ConvNormalizeVolume;
+            bool addToLibrary = ConvAddToLibrary;
+            string outLocId = ConverterOutputLocation?.Id ?? "pc-converted";
+            string stageText = normalizeVol ? "Normalizing & encoding" : "Offline encoding";
+
+            using var convCts = BeginActiveJobCts();
+            CancellationToken convCt = convCts.Token;
+
+            PostUiUpdate(() =>
             {
                 TransferJob = new ActiveTransferJob(
                     "conv",
-                    trk.Title,
-                    ConvNormalizeVolume ? "Normalizing & encoding" : "Offline encoding",
+                    selected[0].Title,
+                    stageText,
                     profileLabel,
-                    done,
+                    0,
                     selected.Count,
-                    Math.Clamp((int)Math.Round(((done + 0.4) / selected.Count) * 100), 5, 95),
-                    (selected.Count - done) * 3,
+                    3,
+                    selected.Count * 3,
                     false);
+            });
 
-                await _backend.TranscodeOfflineAudioAsync(
-                    trk,
-                    outDir,
-                    ConvTargetCodec,
-                    ConverterStateLogic.GetBitrateKbps(ConvBitrate));
-                done++;
+            int succeeded = 0;
+            int failed = 0;
+            bool cancelled = false;
+            string? firstError = null;
+
+            try
+            {
+                await Task.Run(async () =>
+                {
+                    long lastUiPostMs = 0;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+
+                    for (int i = 0; i < selected.Count; i++)
+                    {
+                        convCt.ThrowIfCancellationRequested();
+                        var trk = selected[i];
+                        int currentIdx = i;
+
+                        if (i == 0 || sw.ElapsedMilliseconds - lastUiPostMs >= 60)
+                        {
+                            lastUiPostMs = sw.ElapsedMilliseconds;
+                            int pct = Math.Clamp((int)Math.Round(((currentIdx + 0.35) / selected.Count) * 100), 5, 96);
+                            PostUiUpdate(() =>
+                            {
+                                TransferJob = new ActiveTransferJob(
+                                    "conv",
+                                    trk.Title,
+                                    stageText,
+                                    profileLabel,
+                                    currentIdx,
+                                    selected.Count,
+                                    pct,
+                                    Math.Max(1, (selected.Count - currentIdx) * 3),
+                                    false);
+                            });
+                        }
+
+                        uint? trackKey = ResolveHardwareKeyForTrack(trk);
+                        var res = await _backend.TranscodeOfflineAudioAsync(
+                            trk,
+                            outDir,
+                            targetCodec,
+                            targetBitrateKbps,
+                            convCt,
+                            trackKey).ConfigureAwait(false);
+
+                        if (res.Success)
+                        {
+                            succeeded++;
+                        }
+                        else
+                        {
+                            failed++;
+                            firstError ??= res.ErrorMessage ?? $"Failed to encode '{trk.Title}'.";
+                        }
+
+                        int doneNow = currentIdx + 1;
+                        if (doneNow < selected.Count && sw.ElapsedMilliseconds - lastUiPostMs >= 60)
+                        {
+                            lastUiPostMs = sw.ElapsedMilliseconds;
+                            int donePct = Math.Clamp((int)Math.Round((double)doneNow / selected.Count * 100), 5, 98);
+                            PostUiUpdate(() =>
+                            {
+                                TransferJob = new ActiveTransferJob(
+                                    "conv",
+                                    trk.Title,
+                                    stageText,
+                                    profileLabel,
+                                    doneNow,
+                                    selected.Count,
+                                    donePct,
+                                    Math.Max(1, (selected.Count - doneNow) * 3),
+                                    false);
+                            });
+                        }
+                    }
+                }, CancellationToken.None);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+            finally
+            {
+                EndActiveJobCts(convCts);
             }
 
-            TransferJob = new ActiveTransferJob(
-                "conv",
-                $"{selected.Count} file(s) encoded",
-                "Conversion complete",
-                profileLabel,
-                selected.Count,
-                selected.Count,
-                100,
-                0,
-                true);
+            if (succeeded > 0 && Directory.Exists(outDir))
+            {
+                LoadRealTracksFromFolder(outDir, outLocId);
+                if (addToLibrary && !string.Equals(outLocId, "pc-library", StringComparison.OrdinalIgnoreCase))
+                {
+                    LoadRealTracksFromFolder(outDir, "pc-library");
+                }
+                RefreshAllLists();
+            }
+
+            if (cancelled)
+            {
+                PostUiUpdate(() =>
+                {
+                    TransferJob = new ActiveTransferJob(
+                        "conv",
+                        $"{succeeded}/{selected.Count} encoded before cancel",
+                        "Conversion cancelled",
+                        profileLabel,
+                        succeeded,
+                        selected.Count,
+                        Math.Clamp((int)Math.Round((double)succeeded / selected.Count * 100), 0, 100),
+                        0,
+                        IsCompleted: true);
+                });
+                ShowToast("Conversion Cancelled", $"Encoded {succeeded}/{selected.Count} file(s) before cancellation.", ToastSeverity.Warning);
+                return;
+            }
+
+            string dockMsg = failed == 0
+                ? "Conversion complete"
+                : SanitizeTransferErrorForDock(firstError);
+
+            PostUiUpdate(() =>
+            {
+                TransferJob = new ActiveTransferJob(
+                    "conv",
+                    failed == 0 ? $"{succeeded} file(s) encoded" : $"{succeeded} ok, {failed} failed",
+                    dockMsg,
+                    profileLabel,
+                    succeeded,
+                    selected.Count,
+                    100,
+                    0,
+                    IsCompleted: failed == 0,
+                    IsError: failed > 0,
+                    ErrorText: failed > 0 ? firstError : null);
+            });
+
+            ShowToast(
+                failed == 0 ? "Conversion Complete" : "Conversion Partial",
+                failed == 0
+                    ? $"Encoded {succeeded} file(s) into {outDir}."
+                    : $"Encoded {succeeded}/{selected.Count} file(s). {dockMsg}",
+                failed == 0 ? ToastSeverity.Success : ToastSeverity.Warning);
             return;
         }
 
@@ -1441,8 +1784,62 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void DismissTransferDock()
     {
+        CancelActiveJob();
         StopDemoTransferTimer();
         TransferJob = null;
+    }
+
+    private CancellationTokenSource BeginActiveJobCts()
+    {
+        var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _activeJobCts, cts);
+        if (previous is not null)
+        {
+            try { previous.Cancel(); } catch { }
+            try { previous.Dispose(); } catch { }
+        }
+        return cts;
+    }
+
+    private void EndActiveJobCts(CancellationTokenSource cts)
+    {
+        Interlocked.CompareExchange(ref _activeJobCts, null, cts);
+    }
+
+    public void CancelActiveJob()
+    {
+        var cts = Interlocked.Exchange(ref _activeJobCts, null);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+    }
+
+    private uint? ResolveHardwareKeyForTrack(AudioTrackItem track)
+    {
+        if (!string.IsNullOrWhiteSpace(track.DeviceInstanceId))
+        {
+            var matched = _liveHardwareDevices.FirstOrDefault(
+                d => string.Equals(d.LiveIdentity?.DeviceInstanceId, track.DeviceInstanceId, StringComparison.OrdinalIgnoreCase));
+            if (matched?.LiveIdentity?.HardwareDvIdKey is uint devKey)
+            {
+                return devKey;
+            }
+        }
+
+        return ConnectedDevice?.LiveIdentity?.HardwareDvIdKey;
+    }
+
+    private static void PostUiUpdate(Action action)
+    {
+        if (Avalonia.Application.Current is not null && !Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(action);
+        }
+        else
+        {
+            action();
+        }
     }
 
     public void ToggleTrackSelectionAndRefresh(AudioTrackItem track)
@@ -1521,6 +1918,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(FirmwareDeviceReadinessText));
         OnPropertyChanged(nameof(FirmwareBatteryReadinessText));
         OnPropertyChanged(nameof(CanAllocateAtrac3PlusSlots));
+        OnPropertyChanged(nameof(CustomCodecChoices));
+        var supportedChoices = CustomCodecChoices;
+        if (supportedChoices.Count > 0 && !supportedChoices.Contains(FmCustomCodec))
+        {
+            FmCustomCodec = supportedChoices.FirstOrDefault(c => c.Codec == AudioCodecId.Atrac3Plus) ?? supportedChoices[0];
+        }
     }
     partial void OnTransferJobChanged(ActiveTransferJob? value)
     {
@@ -1644,25 +2047,35 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(PlayerSubtitleOrMeta));
     }
 
-    partial void OnSelectedSourceLocationChanged(TransferLocationItem? value) => RefreshFileManagerLists();
+    partial void OnSelectedSourceLocationChanged(TransferLocationItem? value)
+    {
+        RefreshFileManagerLists();
+        OnPropertyChanged(nameof(SourceDeviceSummary));
+        OnPropertyChanged(nameof(IsPlayerToPcExport));
+        OnPropertyChanged(nameof(TransferCodecSubtitle));
+        OnPropertyChanged(nameof(CanStartTransfer));
+    }
+
     partial void OnSelectedDestLocationChanged(TransferLocationItem? value)
     {
-        if (value is not null && !string.Equals(value.Kind, "device", StringComparison.OrdinalIgnoreCase))
-        {
-            SelectedDestLocation = DestLocations.FirstOrDefault();
-            return;
-        }
-
         RefreshFileManagerLists();
         RefreshFmGroupsForDest(DestDeviceSummary);
         NotifyFmStorageProjection();
         OnPropertyChanged(nameof(DestDeviceSummary));
         OnPropertyChanged(nameof(HasDestDeviceSummary));
+        OnPropertyChanged(nameof(IsPlayerToPcExport));
+        OnPropertyChanged(nameof(TransferCodecSubtitle));
         OnPropertyChanged(nameof(HasDestSlotPool));
         OnPropertyChanged(nameof(DestSlotPoolText));
         OnPropertyChanged(nameof(CanDeleteSelectedDest));
         OnPropertyChanged(nameof(CanStartTransfer));
         OnPropertyChanged(nameof(CanCommitPendingDeviceChanges));
+        OnPropertyChanged(nameof(CustomCodecChoices));
+        var supportedChoices = CustomCodecChoices;
+        if (supportedChoices.Count > 0 && !supportedChoices.Contains(FmCustomCodec))
+        {
+            FmCustomCodec = supportedChoices.FirstOrDefault(c => c.Codec == AudioCodecId.Atrac3Plus) ?? supportedChoices[0];
+        }
     }
     partial void OnFileManagerLeftSearchChanged(string value)
     {
@@ -1822,7 +2235,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         AllLocations.Clear();
         DestLocations.Clear();
-        foreach (var pc in PcLocationCatalog.BuildDefaultPcLocations(DefaultMusicFolder, ConvertedOutputFolder))
+        var defaultPcLocations = PcLocationCatalog.BuildDefaultPcLocations(DefaultMusicFolder, ConvertedOutputFolder);
+        foreach (var pc in defaultPcLocations)
         {
             AllLocations.Add(pc);
         }
@@ -1862,16 +2276,47 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             }
         }
 
+        // COD-43: Allow selecting PC folders (Library, Converted Output, custom folders) as transfer destinations
+        // so users can export tracks from a connected Walkman back to PC cleanly.
+        foreach (var pc in defaultPcLocations)
+        {
+            DestLocations.Add(pc);
+        }
+
+        foreach (var custom in _customFolderLocations)
+        {
+            DestLocations.Add(custom);
+        }
+
         SelectedSourceLocation = AllLocations.FirstOrDefault(l => l.Id == prevSrcId) ?? AllLocations.FirstOrDefault();
-        if (ConnectedDevice is { IsLiveHardware: true } liveConn)
+        string? activeSrcId = SelectedSourceLocation?.Id;
+        var preservedDest = DestLocations.FirstOrDefault(l =>
+            string.Equals(l.Id, prevDstId, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(l.Id, activeSrcId, StringComparison.OrdinalIgnoreCase));
+
+        if (preservedDest is not null)
+        {
+            SelectedDestLocation = preservedDest;
+        }
+        else if (ConnectedDevice is { IsLiveHardware: true } liveConn &&
+                 !string.Equals(liveConn.Id, activeSrcId, StringComparison.OrdinalIgnoreCase))
         {
             SelectedDestLocation = DestLocations.FirstOrDefault(l => l.Id == liveConn.Id)
+                ?? DestLocations.FirstOrDefault(l => !string.Equals(l.Id, activeSrcId, StringComparison.OrdinalIgnoreCase))
                 ?? DestLocations.FirstOrDefault();
         }
         else
         {
-            SelectedDestLocation = DestLocations.FirstOrDefault(l => l.Id == prevDstId)
-                ?? DestLocations.FirstOrDefault(l => l.Id.StartsWith("live:", StringComparison.OrdinalIgnoreCase))
+            SelectedDestLocation = DestLocations.FirstOrDefault(l =>
+                    l.Id.StartsWith("live:", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(l.Id, activeSrcId, StringComparison.OrdinalIgnoreCase))
+                ?? DestLocations.FirstOrDefault(l =>
+                    string.Equals(l.Kind, "device", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(l.Id, activeSrcId, StringComparison.OrdinalIgnoreCase))
+                ?? DestLocations.FirstOrDefault(l =>
+                    string.Equals(l.Id, "pc-converted", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(l.Id, activeSrcId, StringComparison.OrdinalIgnoreCase))
+                ?? DestLocations.FirstOrDefault(l => !string.Equals(l.Id, activeSrcId, StringComparison.OrdinalIgnoreCase))
                 ?? DestLocations.FirstOrDefault();
         }
         ConverterSourceLocation = AllLocations.FirstOrDefault(l => l.Id == prevConvSrc) ?? AllLocations.FirstOrDefault();
@@ -2394,6 +2839,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        CancelActiveJob();
         _folderScanCts?.Cancel();
         _folderScanCts?.Dispose();
         _folderScanCts = null;

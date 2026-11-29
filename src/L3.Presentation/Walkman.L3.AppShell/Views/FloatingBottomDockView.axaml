@@ -92,7 +92,7 @@
                   CornerRadius="12"
                   Padding="0"
                   Command="{Binding DismissTransferDockCommand}"
-                  ToolTip.Tip="Dismiss transfer taskbar">
+                  ToolTip.Tip="Cancel active job or dismiss transfer taskbar">
             <ctrl:StrokeIcon Data="{x:Static ctrl:AeroIcons.Close}" Width="11" Height="11" StrokeThickness="2.1" />
           </Button>
         </Grid>
