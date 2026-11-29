@@ -58,10 +58,10 @@ Gen 3 MagicGate Walkmans (`NW-E400` / `NW-E500` series) require hardware-authent
 - **MP3 Mode (Zero Dependencies):** MP3 transfers (`0xFFFE`) work on any initialized player without OpenMG or SonicStage installed.
 - **Recycling Existing ATRAC3plus Slots (Zero Dependencies):** If your player already has ATRAC3 / ATRAC3plus tracks (or freed slots left over from previous transfers), Apollo reuses those signed slots automatically with zero extra software.
 - **Allocating New Slots (Freshly Formatted Player or Exceeding Current Slot Count):**
-  1. Install Sony's **OpenMG Secure Module** on your Windows PC from your own original Sony Walkman / SonicStage installation media. *(Apollo Manager never bundles or downloads proprietary Sony binaries.)*
-  2. Reconnect your Walkman and start your ATRAC3plus transfer in Apollo — or open **Device & System -> Allocate ATRAC3+ Slots** to pre-allocate slots in advance.
-  3. Apollo invokes its lightweight, self-contained 32-bit helper (`tools/openmg-icv-worker/Walkman.OpenMgIcvWorker.exe`) to request new signed slots through the installed Windows OpenMG COM runtime and cleans up any temporary files automatically.
-  4. If OpenMG is not detected when new slots are needed, Apollo displays a prompt allowing you to locate your own installer, open this guide, or switch directly to **MP3 Mode**.
+  1. **Where to get the runtime:** The 32-bit OpenMG COM components are provided by **Sony SonicStage** (such as *SonicStage 4.3* / *SonicStage 4.3 Ultimate*) or Sony's standalone **OpenMG Secure Module** installer — available from your original Sony Walkman software CD or community preservation archives such as [minidisc.wiki](https://www.minidisc.wiki/) and the Internet Archive. *(Apollo Manager never bundles or downloads proprietary Sony binaries.)*
+  2. **Install once — no SonicStage UI or VM needed:** Run the installer once directly on your **Windows 10/11 host** so Windows registers the 32-bit OpenMG Secure Module (`hdwmcom.dll` / `pfcom.dll` / `omgmisc.dll`). You **never** need to launch SonicStage or set up a Windows XP virtual machine — Apollo calls the registered Windows runtime directly.
+  3. **Allocate slots in Apollo:** Reconnect your Walkman and start your ATRAC3plus transfer in Apollo — or open **Device & System -> Allocate ATRAC3+ Slots** to pre-allocate slots in advance. Apollo invokes its lightweight, self-contained 32-bit helper (`tools/openmg-icv-worker/Walkman.OpenMgIcvWorker.exe`) to request new signed slots and cleans up any temporary files automatically.
+  4. **Prefer zero extra software?** If OpenMG is not detected when new slots are needed, Apollo displays a prompt allowing you to locate your installer, open this guide, or switch directly to **MP3 Mode**.
 
 ---
 
